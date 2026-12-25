@@ -66,4 +66,9 @@
     nop
 1:  svc     #0
 
+    /* A disabled ZT0 has its own reason in the syndrome. */
+    case    EL0, 0, 3 << 24 | 3 << 20
+    smstart za
+    zero    {zt0}
+
     end_cases

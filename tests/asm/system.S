@@ -230,6 +230,33 @@
     .endr
     .endr
 
+    /* SME needs CPACR_EL1.SMEN. In streaming mode, SVE does too, and not ZEN. */
+    .irp    spsr, EL0, EL1H
+    .irp    smen, 0, 1, 2, 3
+    .irp    others, 0, 3 << 16, 3 << 20, 3 << 20 | 3 << 16
+    case    \spsr, 0, \smen << 24 | \others
+    rdsvl   x2, #1
+    svc     #0
+    case    \spsr, 0, \smen << 24 | \others
+    mrs     x2, svcr
+    svc     #0
+    case    \spsr, 0, \smen << 24 | \others
+    smstart sm
+    ptrue   p0.b
+    mrs     x2, svcr
+    smstop
+    svc     #0
+    case    \spsr, 0, \smen << 24 | \others
+    smstart
+    zero    {za}
+    svc     #0
+    case    \spsr, 0, \smen << 24 | \others
+    mrs     x2, tpidr2_el0
+    svc     #0
+    .endr
+    .endr
+    .endr
+
     /* Memory-copy instructions need permission from EL0. */
     case    EL0
     mov     x2, #0

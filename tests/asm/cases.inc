@@ -4,7 +4,7 @@
  * prints: vector offset, ESR, SPSR, ELR relative to the case, FAR.
  */
     .include "common.inc"
-    .arch   armv8.8-a+mops+sve2
+    .arch   armv9.2-a+mops+sve2+sme2
 
     /* PSTATE bits that both emulators implement. */
     .equ    SPSR_MASK, 0xf1f003cf

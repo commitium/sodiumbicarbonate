@@ -115,7 +115,12 @@ add_custom_command(
   COMMAND ${AARCH64_CC} -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -nostdlib
           -static -o mte_user ${CMAKE_CURRENT_SOURCE_DIR}/guest/mte_user.c
   DEPENDS guest/mte_user.c VERBATIM)
-add_custom_target(linux_programs ALL DEPENDS regs kvm mte_user)
+add_custom_command(
+  OUTPUT sme_user
+  COMMAND ${AARCH64_CC} -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -nostdlib
+          -static -o sme_user ${CMAKE_CURRENT_SOURCE_DIR}/guest/sme_user.c
+  DEPENDS guest/sme_user.c VERBATIM)
+add_custom_target(linux_programs ALL DEPENDS regs kvm mte_user sme_user)
 if(EXISTS ${G6_LINUX_DIR}/Image)
   add_test(NAME linux COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
            ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR})

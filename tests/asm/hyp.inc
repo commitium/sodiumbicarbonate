@@ -6,7 +6,7 @@
  * below. ELRs are relative to the case.
  */
     .include "common.inc"
-    .arch   armv8.8-a+sve2
+    .arch   armv9.2-a+sve2+sme2
 
     .equ    SPSR_MASK, 0xf1f003cf
     .equ    EL0, 0x3c0
@@ -115,7 +115,7 @@ next_case:
     .endif
     ldr     x0, =0x30d00800 | 1 << 9 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 18 | 1 << 26
     msr     sctlr_el1, x0
-    mov     x0, #3 << 20 | 3 << 16
+    ldr     x0, =3 << 24 | 3 << 20 | 3 << 16
     msr     cpacr_el1, x0
     mov     x0, #0x303
     msr     cntkctl_el1, x0
@@ -135,9 +135,14 @@ report:                             /* x29 = vector offset */
     .if     TOP == 3
     mov     x0, #0x531
     msr     scr_el3, x0
-    msr     cptr_el3, xzr
+    mov     x0, #1 << 12
+    msr     cptr_el3, x0
     isb
     .endif
+    mov     x0, #0x23ff             /* a case may have left streaming mode on */
+    msr     cptr_el2, x0
+    isb
+    msr     svcr, xzr
     mov     x0, #0x33ff
     msr     cptr_el2, x0
     mov     x0, x29
@@ -392,6 +397,51 @@ top_vectors:
     mrs     x2, cntvct_el0
     svc     #0
     .endm
+
+    /* SME: the traps of instructions, of its registers, and when a mode is missing. */
+    .macro  sme_cases spsr, cptr, cptr3
+    .irp    what, 0, 1, 2, 3, 4, 5, 6, 7, 8
+    case    \spsr, 0, \cptr, cptr3=\cptr3
+    .if     \what == 0
+    rdsvl   x2, #1
+    .elseif \what == 1
+    mrs     x2, svcr
+    .elseif \what == 2
+    smstart
+    mrs     x2, svcr
+    smstop
+    .elseif \what == 3
+    ld1w    {z0.s, z8.s}, pn8/z, [sp]  /* the other kind is in SVE2.1, which QEMU has */
+    .elseif \what == 4
+    zero    {za}
+    .elseif \what == 5
+    zero    {zt0}
+    .elseif \what == 6
+    smstart sm
+    ptrue   p0.b
+    smstop
+    .elseif \what == 7
+    smstart za
+    zero    {za}
+    smstop
+    .elseif \what == 8
+    smstart sm
+    add     v0.4s, v0.4s, v0.4s
+    smstop
+    .endif
+    svc     #0
+    .endr
+    .endm
+    .irp    spsr, EL0, EL1H
+    .irp    cptr, 0x23ff, 0x33ff, 0x27ff, 0x37ff       /* TSM and TFP */
+    sme_cases \spsr, \cptr, 0
+    .if     TOP == 3
+    sme_cases \spsr, \cptr, 1 << 12
+    sme_cases \spsr, \cptr, 1 << 12 | 1 << 8
+    sme_cases \spsr, \cptr, 1 << 12 | 1 << 8 | 1 << 10
+    .endif
+    .endr
+    .endr
     cptr_cases EL1H
     cptr_cases EL0
 
