@@ -206,7 +206,8 @@ def main():
         partitions += [(name, None, size) for name, size in EMPTY]
         write_disk(os.path.join(args.output, "disk.img"), partitions)
     shutil.rmtree(scratch)
-    print(cmdline)
+    # Without the kernel's checks of its own memory, which cost a lot of time.
+    print(cmdline, "kasan=off")
 
 
 def vbmeta_images(directory):

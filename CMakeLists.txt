@@ -48,6 +48,11 @@ add_library(g6core STATIC
   src/cpu/sve_perm.c
   src/cpu/sve_pred.c
   src/cpu/crypto.c)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  target_sources(g6core PRIVATE src/cpu/fastsimd.c)
+  set_source_files_properties(src/cpu/fastsimd.c PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-maes")
+  set_source_files_properties(src/cpu/fast.c PROPERTIES COMPILE_DEFINITIONS G6_HOST_SIMD)
+endif()
 target_include_directories(g6core PUBLIC src)
 target_compile_options(g6core PUBLIC -Wall -Wextra -Werror)
 find_package(Threads REQUIRED)

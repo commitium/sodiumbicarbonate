@@ -62,6 +62,9 @@ lists accesses to unknown hardware, which otherwise reads as zero.
 With `-j`, each core has a host thread of its own, which is several times faster if
 the guest keeps more than one busy. Without it, cores take turns in a fixed order.
 
+On an x86-64 host with AVX2, common vector and floating-point instructions run on the
+host's vector unit, whenever its result is sure to be the same as an Arm core's.
+
 `-b FILE` adds a disk, `/dev/vda`. The Pixel's kernel needs `virtio_*.ko` from
 `images/pixel` for it; `tests/linux.sh` shows how to add files to the ramdisk and
 load them. The guest writes to the file itself.

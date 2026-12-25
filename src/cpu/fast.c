@@ -224,6 +224,100 @@ static fast_fn *const pairs[2][2][3] = {
     { PAIR_NAMES(stp_w), PAIR_NAMES(stp_x) }, { PAIR_NAMES(ldp_w), PAIR_NAMES(ldp_x) },
 };
 
+/* ---- Loads and stores of vector registers ---- */
+
+HANDLER(general_vector) { return cpu_decode_exec(cpu, op->insn); }
+
+/* Compilers and debuggers place 16-byte values freely, so these may be misaligned. */
+static inline uint8_t *vector_ram(struct cpu *cpu, uint64_t va, unsigned size, unsigned align, bool write)
+{
+    if (UNLIKELY((va & (align - 1)) && cpu->sctlr[cpu->el ? cpu->el : 1] >> 1 & 1))
+        return NULL;
+    return ram(cpu, va, size, 1, write);
+}
+
+#define VECTOR_ADDRESS(mode) \
+    if (UNLIKELY(!vectors_ready(cpu))) \
+        return general_vector(cpu, op); \
+    ADDRESS(mode)
+#define VECTOR_LOAD(name, type, mode) \
+    HANDLER(name) \
+    { \
+        VECTOR_ADDRESS(mode) \
+        const uint8_t *p = vector_ram(cpu, addr, sizeof(type), sizeof(type), false); \
+        union vreg v = { 0 }; \
+        if (UNLIKELY(!p)) \
+            return general_ldst(cpu, op); \
+        memcpy(&v, p, sizeof(type)); \
+        WRITE_BACK(mode) \
+        cpu->vr[op->rd] = v; \
+        return next(cpu); \
+    }
+#define VECTOR_STORE(name, type, mode) \
+    HANDLER(name) \
+    { \
+        VECTOR_ADDRESS(mode) \
+        uint8_t *p = vector_ram(cpu, addr, sizeof(type), sizeof(type), true); \
+        if (UNLIKELY(!p)) \
+            return general_ldst(cpu, op); \
+        memcpy(p, &cpu->vr[op->rd], sizeof(type)); \
+        WRITE_BACK(mode) \
+        return next(cpu); \
+    }
+#define VECTOR_BOTH(name, type) \
+    MODES(VECTOR_STORE, str_##name, type) MODES(VECTOR_LOAD, ldr_##name, type)
+typedef unsigned __int128 quad;
+VECTOR_BOTH(vb, uint8_t)
+VECTOR_BOTH(vh, uint16_t)
+VECTOR_BOTH(vs, uint32_t)
+VECTOR_BOTH(vd, uint64_t)
+VECTOR_BOTH(vq, quad)
+
+/* By size, and whether it is a load. */
+static fast_fn *const vectors[5][2][5] = {
+    { NAMES(str_vb), NAMES(ldr_vb) }, { NAMES(str_vh), NAMES(ldr_vh) }, { NAMES(str_vs), NAMES(ldr_vs) },
+    { NAMES(str_vd), NAMES(ldr_vd) }, { NAMES(str_vq), NAMES(ldr_vq) },
+};
+
+#define VECTOR_PAIR_LOAD(name, type, mode) \
+    HANDLER(name) \
+    { \
+        VECTOR_ADDRESS(mode) \
+        const uint8_t *p = vector_ram(cpu, addr, 2 * sizeof(type), sizeof(type), false); \
+        union vreg a = { 0 }, b = { 0 }; \
+        if (UNLIKELY(!p)) \
+            return general_ldst(cpu, op); \
+        memcpy(&a, p, sizeof(type)); \
+        memcpy(&b, p + sizeof(type), sizeof(type)); \
+        cpu->vr[op->rd] = a; \
+        cpu->vr[op->rm] = b; \
+        WRITE_BACK(mode) \
+        return next(cpu); \
+    }
+#define VECTOR_PAIR_STORE(name, type, mode) \
+    HANDLER(name) \
+    { \
+        VECTOR_ADDRESS(mode) \
+        uint8_t *p = vector_ram(cpu, addr, 2 * sizeof(type), sizeof(type), true); \
+        if (UNLIKELY(!p)) \
+            return general_ldst(cpu, op); \
+        memcpy(p, &cpu->vr[op->rd], sizeof(type)); \
+        memcpy(p + sizeof(type), &cpu->vr[op->rm], sizeof(type)); \
+        WRITE_BACK(mode) \
+        return next(cpu); \
+    }
+PAIR_MODES(VECTOR_PAIR_STORE, stp_vs, uint32_t)
+PAIR_MODES(VECTOR_PAIR_STORE, stp_vd, uint64_t)
+PAIR_MODES(VECTOR_PAIR_STORE, stp_vq, quad)
+PAIR_MODES(VECTOR_PAIR_LOAD, ldp_vs, uint32_t)
+PAIR_MODES(VECTOR_PAIR_LOAD, ldp_vd, uint64_t)
+PAIR_MODES(VECTOR_PAIR_LOAD, ldp_vq, quad)
+
+static fast_fn *const vector_pairs[2][3][3] = {
+    { PAIR_NAMES(stp_vs), PAIR_NAMES(stp_vd), PAIR_NAMES(stp_vq) },
+    { PAIR_NAMES(ldp_vs), PAIR_NAMES(ldp_vd), PAIR_NAMES(ldp_vq) },
+};
+
 /* ---- Decoding ---- */
 
 static uint8_t dest(unsigned r) { return (uint8_t)(r == 31 ? R_UNUSED : r); }
@@ -386,6 +480,65 @@ static void decode_ldst(struct fast_op *op, uint32_t insn)
     op->run = singles[size][opc][mode];
 }
 
+/* The same with vector registers. */
+static void decode_vector_ldst(struct fast_op *op, uint32_t insn)
+{
+    unsigned size = bits(insn, 31, 30), type = bits(insn, 11, 10), rt = bits(insn, 4, 0), rt2 = bits(insn, 14, 10);
+    bool load = bit(insn, 22);
+    enum addressing mode;
+
+    op->rn = or_sp(bits(insn, 9, 5));
+    op->rd = (uint8_t)rt;
+    if ((insn & 0x3e000000) == 0x2c000000) {
+        static const enum addressing modes[] = { OFFSET, POST, OFFSET, PRE };
+
+        mode = modes[bits(insn, 24, 23)];
+        if (size == 3 || (load && rt == rt2))
+            return;
+        op->imm = (uint64_t)sext(bits(insn, 21, 15), 7) * (4u << size);
+        op->rm = (uint8_t)rt2;
+        op->run = vector_pairs[load][size][mode];
+        return;
+    }
+    if ((insn & 0x3e000000) != 0x3c000000)
+        return;
+    if (bit(insn, 23)) {
+        if (size)
+            return;
+        size = 4;
+    }
+    if (bit(insn, 24)) {
+        mode = OFFSET;
+        op->imm = (uint64_t)bits(insn, 21, 10) << size;
+    } else if (!bit(insn, 21)) {
+        if (type == 2)
+            return;
+        mode = type == 0 ? OFFSET : type == 1 ? POST : PRE;
+        op->imm = (uint64_t)sext(bits(insn, 20, 12), 9);
+    } else if (type == 2 && bit(insn, 14)) {
+        mode = bit(insn, 13) ? INDEX : INDEX_W;
+        op->imm = bit(insn, 15);
+        op->extra = (uint8_t)(bit(insn, 12) ? size : 0);
+    } else {
+        return;
+    }
+    op->run = vectors[size][load][mode];
+}
+
+#ifdef G6_HOST_SIMD
+static bool host_simd(void)
+{
+    static int8_t known;                /* finding out takes long */
+    int8_t is = __atomic_load_n(&known, __ATOMIC_RELAXED);
+
+    if (!is) {
+        is = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("aes") ? 1 : -1;
+        __atomic_store_n(&known, is, __ATOMIC_RELAXED);
+    }
+    return is > 0;
+}
+#endif
+
 void fast_decode(struct fast_op *op, uint32_t insn)
 {
     *op = (struct fast_op){
@@ -404,6 +557,15 @@ void fast_decode(struct fast_op *op, uint32_t insn)
     case 0x4: case 0xc:                                 /* no SIMD registers */
         decode_ldst(op, insn);
         break;
+    case 0x6: case 0xe:
+        decode_vector_ldst(op, insn);
+        break;
+#ifdef G6_HOST_SIMD
+    case 0x7: case 0xf:
+        if (host_simd())
+            fast_decode_simd(op, insn, op->rd);
+        break;
+#endif
     case 0x5: case 0xd:
         op->run = general_dp_reg;
         decode_dp_reg(op, insn);

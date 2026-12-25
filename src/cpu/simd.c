@@ -1130,48 +1130,65 @@ static enum step_result vec_copy(struct cpu *cpu, uint32_t insn, bool scalar)
     return STEP_OK;
 }
 
-static enum step_result vec_modified_imm(struct cpu *cpu, uint32_t insn)
+/* The 64 bits that an instruction with an immediate has for each half of the register. */
+static bool expand_imm(uint32_t insn, uint64_t *imm)
 {
     bool q = bit(insn, 30), op = bit(insn, 29), o2 = bit(insn, 11);
-    unsigned cmode = bits(insn, 15, 12), rd = bits(insn, 4, 0);
-    unsigned imm8 = bits(insn, 18, 16) << 5 | bits(insn, 9, 5);
-    uint64_t imm;
-    union vreg r = { 0 };
+    unsigned cmode = bits(insn, 15, 12), imm8 = bits(insn, 18, 16) << 5 | bits(insn, 9, 5);
+    uint64_t v;
 
     if (o2) {                               /* FMOV (vector, half precision) */
         if (op || cmode != 0xf)
-            return STEP_UNDEF;
-        imm = fp_expand_imm(FP_HALF, imm8) * 0x0001000100010001ull;
+            return false;
+        v = fp_expand_imm(FP_HALF, imm8) * 0x0001000100010001ull;
     } else if (cmode < 0x8) {
-        imm = ((uint64_t)imm8 << (8 * (cmode >> 1))) * 0x0000000100000001ull;
+        v = ((uint64_t)imm8 << (8 * (cmode >> 1))) * 0x0000000100000001ull;
     } else if (cmode < 0xc) {
-        imm = ((uint64_t)imm8 << (8 * (cmode >> 1 & 1))) * 0x0001000100010001ull;
+        v = ((uint64_t)imm8 << (8 * (cmode >> 1 & 1))) * 0x0001000100010001ull;
     } else if (cmode < 0xe) {
-        imm = cmode & 1 ? (uint64_t)imm8 << 16 | 0xffff : (uint64_t)imm8 << 8 | 0xff;
-        imm *= 0x0000000100000001ull;
+        v = cmode & 1 ? (uint64_t)imm8 << 16 | 0xffff : (uint64_t)imm8 << 8 | 0xff;
+        v *= 0x0000000100000001ull;
+    } else if (cmode == 0xe && op) {
+        v = 0;
+        for (int i = 0; i < 8; i++)
+            if (imm8 >> i & 1)
+                v |= 0xffull << (8 * i);
     } else if (cmode == 0xe) {
-        if (op) {
-            imm = 0;
-            for (int i = 0; i < 8; i++)
-                if (imm8 >> i & 1)
-                    imm |= 0xffull << (8 * i);
-            for (unsigned i = 0; i < (q ? 2 : 1); i++)
-                r.d[i] = imm;
-            return done(cpu, rd, &r);
-        }
-        imm = imm8 * 0x0101010101010101ull;
+        v = imm8 * 0x0101010101010101ull;
     } else if (op) {
         if (!q)
-            return STEP_UNDEF;
-        imm = fp_expand_imm(FP_DOUBLE, imm8);
+            return false;
+        v = fp_expand_imm(FP_DOUBLE, imm8);
     } else {
-        imm = fp_expand_imm(FP_SINGLE, imm8) * 0x0000000100000001ull;
+        v = fp_expand_imm(FP_SINGLE, imm8) * 0x0000000100000001ull;
     }
-    for (unsigned i = 0; i < (q ? 2 : 1); i++) {
-        if (cmode < 0xc && (cmode & 1))     /* ORR, BIC */
-            r.d[i] = op ? cpu->vr[rd].d[i] & ~imm : cpu->vr[rd].d[i] | imm;
-        else
-            r.d[i] = op && cmode < 0xe ? ~imm : imm;
+    *imm = op && cmode < 0xe ? ~v : v;
+    return true;
+}
+
+/* ORR and BIC, which change the register rather than set it. */
+static bool imm_changes(uint32_t insn)
+{
+    return bits(insn, 15, 12) < 0xc && bit(insn, 12);
+}
+
+bool simd_constant(uint32_t insn, uint64_t *imm)
+{
+    return !imm_changes(insn) && expand_imm(insn, imm);
+}
+
+static enum step_result vec_modified_imm(struct cpu *cpu, uint32_t insn)
+{
+    unsigned rd = bits(insn, 4, 0);
+    uint64_t imm;
+    union vreg r = { 0 };
+
+    if (!expand_imm(insn, &imm))
+        return STEP_UNDEF;
+    for (unsigned i = 0; i < (bit(insn, 30) ? 2 : 1); i++) {
+        uint64_t old = cpu->vr[rd].d[i];
+
+        r.d[i] = !imm_changes(insn) ? imm : bit(insn, 29) ? old & imm : old | imm;
     }
     return done(cpu, rd, &r);
 }

@@ -232,6 +232,27 @@ def interesting(r):
     return r.getrandbits(64)
 
 
+def plain(r, double):
+    """64 bits with one or two numbers of the kind that programs compute with."""
+    def number(bias, ebits, fbits):
+        k = r.randrange(40)
+        if k == 0:
+            return r.getrandbits(1) << (ebits + fbits)                  # 0
+        if k == 1:                      # results may be too small or too large
+            e = r.choice([1, 2, bias // 2, bias * 3 // 2, 2 * bias - 1, 2 * bias, bias - fbits])
+        else:
+            e = bias + r.randrange(-6, 7)
+        fraction = r.getrandbits(fbits)
+        if k % 3 == 0:                  # often exact, or equal to others
+            fraction &= 7 << (fbits - 3)
+            e = bias + r.randrange(-1, 2) if k > 1 else e
+        return r.getrandbits(1) << (ebits + fbits) | e << fbits | fraction
+
+    if double:
+        return number(1023, 11, 52)
+    return number(127, 8, 23) << 32 | number(127, 8, 23)
+
+
 def predicate(r):
     """A bit for each byte of a vector; often all elements of some size."""
     p = r.choice([0xffff, 0x5555, 0x1111, 0x0101, r.getrandbits(16), r.getrandbits(16),
@@ -275,6 +296,7 @@ def main():
     p.add_argument("--match", default="", help="only encodings whose name matches this regex")
     p.add_argument("--only", type=int, help="keep a single record and dump its whole state")
     p.add_argument("--list", action="store_true", help="print the index, word and name of each")
+    p.add_argument("--plain", action="store_true", help="mostly ordinary floating-point numbers")
     p.add_argument("--vl", type=int, default=128, help="bits in a vector")
     args = p.parse_args()
     global VL, SCRATCH_MID
@@ -339,7 +361,11 @@ def main():
                 pg = predicates[chosen][(bits(insn, 12, 10) + VL // 16 - 1) % 16]
                 if not pg >> (16 - (1 << "bhwdq".index(name[3]))) & 1:
                     continue
-            records.append((insn, fpcr(r), chosen, regs, name, modes(r, row)))
+            fp, mode = fpcr(r), modes(r, row)
+            if args.plain and r.randrange(8):
+                fp &= ~(3 << 22)        # round to nearest
+                mode &= 1
+            records.append((insn, fp, chosen, regs, name, mode))
             done += 1
         if not done and not re.match("(CPYF?|SET)[PM]", name):      # tests/asm/mops.S
             raise SystemExit(f"no usable instances of {name}")
@@ -375,7 +401,7 @@ def main():
                 f.write(f"    .quad {v:#x}\n")
             f.write(f"    {quad(tagged(('ptr', SCRATCH_MID)))}\n")
             for _ in range(64):
-                f.write(f"    .quad {interesting(r):#x}\n")
+                f.write(f"    .quad {plain(r, i % 2) if args.plain else interesting(r):#x}\n")
             f.write(f"    .quad {r.getrandbits(4) << 28:#x}, 0\n")
             for p in predicates[i]:
                 f.write(f"    .hword {p:#x}\n")

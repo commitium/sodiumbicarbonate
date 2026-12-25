@@ -174,6 +174,10 @@ if(Python3_FOUND AND QEMU_SYSTEM)
       COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/isa.sh $<TARGET_FILE:g6emu>
               --count ${G6_ISA_COUNT} --seed ${seed})
   endforeach()
+  # Ordinary numbers, which take the quick way through the host's vector unit.
+  add_test(NAME isa_plain_vs_qemu
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/isa.sh $<TARGET_FILE:g6emu> --count 100 --seed 6 --plain
+            --match "^(F|SCVTF|UCVTF)")
   # Longer vectors than these cores have outside streaming mode find wrong assumptions.
   foreach(length 256 512)
     add_test(NAME isa_vl${length}_vs_qemu
