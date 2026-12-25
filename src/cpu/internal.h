@@ -184,4 +184,10 @@ enum step_result exec_dp_reg(struct cpu *cpu, uint32_t insn);
 enum step_result exec_branch_sys(struct cpu *cpu, uint32_t insn);
 enum step_result exec_ldst(struct cpu *cpu, uint32_t insn);
 
+/*
+ * CPACR_EL1, CPTR_EL2 and CPTR_EL3 can trap FP and SIMD: false, with the trap
+ * filled in, if they do.
+ */
+bool fp_enabled(struct cpu *cpu);
+
 #endif

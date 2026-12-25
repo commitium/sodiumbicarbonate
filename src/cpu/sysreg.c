@@ -444,15 +444,8 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
         if ((key & ~7u) == SR(3, 3, 14, 2, 0) && !(cpu->cnthctl & 2))
             return sysreg_trap(cpu, insn, 2);
     }
-    if (fp_register(key)) {
-        /* Borrow the FP access check through a harmless FP instruction. */
-        uint64_t pc = cpu->pc;
-        enum step_result res = cpu_decode_exec(cpu, 0x1e604000);    /* fmov d0, d0 */
-
-        if (res != STEP_OK)
-            return res;
-        cpu->pc = pc;
-    }
+    if (fp_register(key) && !fp_enabled(cpu))
+        return STEP_TRAP;
 
     if (read) {
         ok = read_register(cpu, key, &v);

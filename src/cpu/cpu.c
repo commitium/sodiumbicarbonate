@@ -279,8 +279,7 @@ static bool take_interrupt(struct cpu *cpu)
     return false;
 }
 
-/* CPACR_EL1, CPTR_EL2 and CPTR_EL3 can trap FP and SIMD. */
-static bool fp_enabled(struct cpu *cpu)
+bool fp_enabled(struct cpu *cpu)
 {
     unsigned fpen = cpu->cpacr >> 20 & 3, target = 0;
 

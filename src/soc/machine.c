@@ -7,7 +7,7 @@
 #include <unistd.h>
 
 #define QUANTUM 1000            /* instructions per core per turn */
-#define INPUT_INTERVAL 1000000  /* ticks between looks at the host terminal */
+#define TICK_INTERVAL 1000000   /* between looks at the host terminal */
 #define ESCAPE 0x01             /* Ctrl-A, then x to quit */
 
 bool machine_init(struct machine *m, unsigned ncpus, uint64_t ram_size, unsigned start_el)
@@ -119,7 +119,7 @@ static bool poll_input(struct machine *m, int timeout_ms)
 
 enum step_result machine_run(struct machine *m, uint64_t limit)
 {
-    uint64_t next_input = 0;
+    uint64_t next_tick = 0;
     bool input = true;
 
     while (!m->stop && (!limit || m->time < limit)) {
@@ -149,6 +149,8 @@ enum step_result machine_run(struct machine *m, uint64_t limit)
             uint64_t deadline = next_deadline(m);
 
             fflush(stdout);
+            if (m->uart.rx_count > m->uart.rx_fifo && deadline > next_tick)
+                deadline = next_tick;       /* there is input to hand over */
             if (deadline == UINT64_MAX && !input) {
                 fprintf(stderr, "g6emu: every core is waiting and nothing can wake them\n");
                 return STEP_FATAL;
@@ -175,9 +177,10 @@ enum step_result machine_run(struct machine *m, uint64_t limit)
         }
         for (unsigned i = 0; i < m->ncpus; i++)
             machine_update_timers(&m->cpus[i]);
-        if (input && m->time >= next_input) {
-            input = poll_input(m, 0);
-            next_input = m->time + INPUT_INTERVAL;
+        if (m->time >= next_tick) {
+            input = input && poll_input(m, 0);
+            uart_tick(&m->uart);
+            next_tick = m->time + TICK_INTERVAL;
         }
     }
     return STEP_OK;

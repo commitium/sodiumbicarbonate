@@ -37,7 +37,7 @@ tests/diff/             lockstep comparison against QEMU
 - [x] **M2 Base ISA:** all integer instructions, atomics, FP and Advanced SIMD; differential tests against QEMU pass.
 - [x] **M3 System level:** exception levels EL0-EL3, system registers, exceptions, MMU, per-core ID registers (checked against the TRMs). (Done except: ID register values are not yet checked against the TRMs, and VHE, debug and software step are not implemented.)
 - [x] **M4 SoC:** 7 cores, interrupt controller, timers, PSCI; multicore bare-metal test.
-- [ ] **M5 Linux:** boot a generic arm64 kernel with our own device tree to a BusyBox shell.
+- [x] **M5 Linux:** boot a generic arm64 kernel with our own device tree to a BusyBox shell.
 - [ ] **M6 Armv9 extensions:** SVE2, SME2, pointer authentication, BTI, MTE.
 - [ ] **M7 Pixel kernel:** extract the device tree and kernel from a Pixel 11 factory image (you download it, accepting Google's terms), map the real addresses, add drivers' minimum behaviour until it prints and reaches early userspace.
 - [ ] **M8 Further:** storage, display, Android userspace; GPU/TPU only if information appears.

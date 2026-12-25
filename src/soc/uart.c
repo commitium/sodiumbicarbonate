@@ -12,9 +12,32 @@ enum {
 enum { FR_RXFE = 1 << 4, FR_TXFE = 1 << 7 };
 enum { INT_RX = 1 << 4, INT_TX = 1 << 5, INT_RT = 1 << 6 };
 
+#define FIFO_SIZE 16
+#define POLLING 100             /* a guest that looks this often wants input */
+#define SETTLE_TICKS 20
+
+/*
+ * Drivers empty the FIFO whenever they start up, and Linux opens and closes its
+ * console several times while it boots. That would lose input typed (or piped
+ * in) early, so it stays with the host until the guest has listened for a while.
+ */
+static bool listening(const struct uart *u)
+{
+    return (u->imsc & (INT_RX | INT_RT)) || u->empty_polls >= POLLING;
+}
+
+static void fill_fifo(struct uart *u)
+{
+    if (!listening(u))
+        u->settled = 0;
+    else if (u->settled >= SETTLE_TICKS && !u->rx_fifo)
+        u->rx_fifo = u->rx_count < FIFO_SIZE ? u->rx_count : FIFO_SIZE;
+}
+
 static void update_irq(struct uart *u)
 {
-    if (u->rx_count)
+    fill_fifo(u);
+    if (u->rx_fifo)
         u->ris |= INT_RX | INT_RT;
     else
         u->ris &= ~(uint32_t)(INT_RX | INT_RT);
@@ -37,15 +60,20 @@ static bool uart_read(void *opaque, uint64_t offset, unsigned size, uint64_t *va
     switch (offset) {
     case UARTDR:
         *value = 0;
-        if (u->rx_count) {
+        if (u->rx_fifo) {
             *value = u->rx[u->rx_head];
             u->rx_head = (u->rx_head + 1) % sizeof(u->rx);
             u->rx_count--;
+            u->rx_fifo--;
             update_irq(u);
         }
         break;
     case UARTRSR: *value = 0; break;
-    case UARTFR: *value = FR_TXFE | (u->rx_count ? 0 : FR_RXFE); break;
+    case UARTFR:
+        if (!u->rx_fifo && u->empty_polls < POLLING && ++u->empty_polls == POLLING)
+            update_irq(u);
+        *value = FR_TXFE | (u->rx_fifo ? 0 : FR_RXFE);
+        break;
     case UARTCR: *value = u->cr; break;
     case UARTIMSC: *value = u->imsc; break;
     case UARTRIS: *value = u->ris; break;
@@ -67,6 +95,7 @@ static bool uart_write(void *opaque, uint64_t offset, unsigned size, uint64_t va
         fputc((int)(value & 0xff), u->out);
         if ((value & 0xff) == '\n' || u->rx_count || (u->imsc & INT_RX))
             fflush(u->out);
+        u->empty_polls = 0;             /* it was only waiting to send */
         u->ris |= INT_TX;               /* sent at once, so there is room again */
         break;
     case UARTRSR: case UARTFR: break;
@@ -77,6 +106,12 @@ static bool uart_write(void *opaque, uint64_t offset, unsigned size, uint64_t va
     }
     update_irq(u);
     return true;
+}
+
+void uart_tick(struct uart *u)
+{
+    if (listening(u) && u->settled < SETTLE_TICKS && ++u->settled == SETTLE_TICKS)
+        update_irq(u);
 }
 
 void uart_init(struct uart *u, FILE *out, struct gic *gic, unsigned irq)

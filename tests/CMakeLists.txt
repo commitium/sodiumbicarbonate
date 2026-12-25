@@ -48,7 +48,7 @@ guest_program(hello ${ASM_DIR}/hello.S)
 guest_test(hello)
 set_tests_properties(hello PROPERTIES PASS_REGULAR_EXPRESSION "hello from Tensor G6")
 
-foreach(name mops system)
+foreach(name mops system fpstate)
   guest_program(${name} ${ASM_DIR}/${name}.S)
   guest_test(${name})
 endforeach()
@@ -83,6 +83,20 @@ guest_test(multicore 1 7)
 guest_program(known ${ASM_DIR}/known.S)
 add_test(NAME known COMMAND sh -c
   "$<TARGET_FILE:g6emu> known.elf | diff - ${ASM_DIR}/known.expected")
+
+# Boots Linux if tools/build-linux.sh has been run.
+set(G6_LINUX_DIR ${CMAKE_BINARY_DIR}/linux CACHE PATH "output of tools/build-linux.sh")
+add_custom_command(
+  OUTPUT regs
+  COMMAND ${AARCH64_CC} -nostdlib -static -o regs ${CMAKE_CURRENT_SOURCE_DIR}/guest/regs.S
+  DEPENDS guest/regs.S VERBATIM)
+add_custom_target(regs_program ALL DEPENDS regs)
+if(EXISTS ${G6_LINUX_DIR}/Image)
+  add_test(NAME linux COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
+           ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR}/regs)
+else()
+  message(STATUS "No Linux image in ${G6_LINUX_DIR}: the boot test is left out")
+endif()
 
 if(Python3_FOUND AND QEMU_SYSTEM)
   # Every supported encoding against QEMU.
