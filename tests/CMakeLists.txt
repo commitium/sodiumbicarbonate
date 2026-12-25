@@ -99,6 +99,13 @@ if(EXISTS ${G6_LINUX_DIR}/Image)
 else()
   message(STATUS "No Linux image in ${G6_LINUX_DIR}: the boot test is left out")
 endif()
+set(G6_PIXEL_DIR ${CMAKE_SOURCE_DIR}/images/pixel CACHE PATH "output of tools/get-pixel-kernel.sh")
+if(EXISTS ${G6_LINUX_DIR}/Image AND EXISTS ${G6_PIXEL_DIR}/Image)
+  add_test(NAME pixel_linux COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
+           ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR}/regs ${G6_PIXEL_DIR})
+else()
+  message(STATUS "No Pixel kernel in ${G6_PIXEL_DIR}: its boot test is left out")
+endif()
 
 if(Python3_FOUND AND QEMU_SYSTEM)
   # Every supported encoding against QEMU.

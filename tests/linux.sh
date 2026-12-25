@@ -1,8 +1,9 @@
 #!/bin/sh
 # Boot Linux to a shell on all cores, run commands there and check the results.
-# Usage: linux.sh G6EMU DIR REGS
+# Usage: linux.sh G6EMU DIR REGS [PIXEL_DIR]
 # DIR is as written by tools/build-linux.sh, REGS is the program guest/regs.S.
-emu=$1 dir=$2 regs=$3
+# PIXEL_DIR is as written by tools/get-pixel-kernel.sh; its kernel is used if given.
+emu=$1 dir=$2 regs=$3 pixel=${4:-}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 # Work whose output must equal the host's.
@@ -29,11 +30,22 @@ echo END
 echo "cores $(nproc)"
 echo "C1-Ultra $(grep -c 'CPU part.*0xd8c' /proc/cpuinfo), C1-Pro $(grep -c 'CPU part.*0xd8b' /proc/cpuinfo)"
 a=$(cut -d. -f1 /proc/uptime); sleep 3; b=$(cut -d. -f1 /proc/uptime); echo "slept $((b - a))"
-dmesg | grep -iE 'warn|bug|oops|error|stall|unhandled' | sed 's/^/PROBLEM: /'
-poweroff -f
 EXTRA
+    if [ "$pixel" ]; then
+        # It has much hardware that is not there to complain about.
+        echo "dmesg | grep -E 'BUG:|Oops|stall|unhandled|Internal error' | sed 's/^/PROBLEM: /'"
+        echo 'echo "board $(tr -d "\0" < /proc/device-tree/compatible)"'
+    else
+        echo "dmesg | grep -iE 'warn|bug|oops|error|stall|unhandled' | sed 's/^/PROBLEM: /'"
+    fi
+    echo "poweroff -f"
 } > "$tmp/input"
-"$emu" -k "$dir/Image" -i "$tmp/initramfs" -c "console=ttyAMA0" -n 200000000000 \
+if [ "$pixel" ]; then
+    set -- -k "$pixel/Image" -d "$pixel/malibu-b0.dtb"
+else
+    set -- -k "$dir/Image" -c console=ttyAMA0
+fi
+"$emu" "$@" -i "$tmp/initramfs" -n 200000000000 \
     < "$tmp/input" 2>&1 | tr -d '\r' > "$tmp/log"
 sed -n '/^BEGIN$/,/^END$/p' "$tmp/log" | sed '1d;$d' > "$tmp/actual"
 
@@ -45,6 +57,7 @@ check '^C1-Ultra 1, C1-Pro 6$'
 check '^registers fine$'
 check '^slept [34]$'
 check 'reboot: Power down'
+[ -z "$pixel" ] || check '^board google,mbu$'
 if grep '^PROBLEM' "$tmp/log"; then ok=false; fi
 $ok || { tail -40 "$tmp/log"; exit 1; }
 echo "Linux booted, worked and powered off"

@@ -3,15 +3,22 @@
 An AArch64 emulator written from scratch in C, working towards Google's
 Tensor G6 (Pixel 11). See [plan.md](plan.md) for the milestones.
 
-**Status: M5.** All A64 integer, atomic,
-floating-point and Advanced SIMD instructions up to the Armv8.8/9.3 baseline
-are implemented, plus pointer authentication (QARMA3) and BTI. Memory tagging,
-SVE, SME, SM3 and SM4 are missing. Exception levels EL0 to EL3 and both stages of the MMU are
-tested against QEMU too, as are the GICv3 (without LPIs), timers, PSCI and
-seven cores running together. It boots Linux to a shell on all seven cores.
+**Status: M7, with parts of M6 missing.** It boots the Pixel 11's own kernel
+(Android 17, Linux 6.18), with Google's device tree for the chip, to a shell on
+all seven cores. That is the kernel only, not Android: no storage, display, GPU,
+TPU or any other Pixel hardware beyond the cores, interrupt controller, timers
+and serial port is modelled.
 
-The memory map is a placeholder that matches QEMU's `virt` board, not the real
-chip. Core counts and clocks come from press coverage and leaks.
+All A64 integer, atomic, floating-point and Advanced SIMD instructions up to the
+Armv8.8/9.3 baseline are implemented, plus pointer authentication (QARMA3) and
+BTI. Memory tagging, SVE, SME, SM3 and SM4 are missing, and the ID registers say
+so. Exception levels EL0 to EL3, both stages of the MMU, the GICv3 (without
+LPIs), timers, PSCI and multicore operation are tested against QEMU.
+
+There are two boards. `pixel` has the real addresses and core layout, from
+Google's GPL device tree sources. `virt` has the addresses of QEMU's board of
+that name, for running the same tests on both. Clock speeds come from press
+coverage and only describe the cores: this is not a timing simulator.
 
 ## Build and test
 
@@ -29,7 +36,16 @@ OpenSSL headers):
     tools/build-linux.sh build/linux
     build/g6emu -k build/linux/Image -i build/linux/initramfs.gz -c console=ttyAMA0
 
-Ctrl-A x quits. Run `cmake -B build` again afterwards to add the boot test.
+For the Pixel 11's kernel, which needs that root file system too (and `lz4`):
+
+    tools/get-pixel-kernel.sh images/pixel
+    build/g6emu -k images/pixel/Image -d images/pixel/malibu-b0.dtb -i build/linux/initramfs.gz
+
+This changes the serial console in the device tree to use a generic driver,
+because nothing models the firmware that controls clocks, power and pins. `-v`
+lists accesses to unknown hardware, which otherwise reads as zero.
+
+Ctrl-A x quits. Run `cmake -B build` again afterwards to add the boot tests.
 `build/g6emu` without arguments lists the options.
 
 The `*_vs_qemu` tests run the same program on g6emu and QEMU and require

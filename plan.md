@@ -38,8 +38,8 @@ tests/diff/             lockstep comparison against QEMU
 - [x] **M3 System level:** exception levels EL0-EL3, system registers, exceptions, MMU, per-core ID registers (checked against the TRMs). (Done except: ID register values are not yet checked against the TRMs, and VHE, debug and software step are not implemented.)
 - [x] **M4 SoC:** 7 cores, interrupt controller, timers, PSCI; multicore bare-metal test.
 - [x] **M5 Linux:** boot a generic arm64 kernel with our own device tree to a BusyBox shell.
-- [ ] **M6 Armv9 extensions:** SVE2, SME2, pointer authentication, BTI, MTE.
-- [ ] **M7 Pixel kernel:** extract the device tree and kernel from a Pixel 11 factory image (you download it, accepting Google's terms), map the real addresses, add drivers' minimum behaviour until it prints and reaches early userspace.
+- [ ] **M6 Armv9 extensions:** SVE2, SME2, pointer authentication, BTI, MTE. (Pointer authentication and BTI are done.)
+- [x] **M7 Pixel kernel:** map the real addresses, add drivers' minimum behaviour until the Pixel 11 kernel prints and reaches early userspace. (Done with the kernel and device tree that GrapheneOS publishes instead of the factory image: same Google sources, but GPL-licensed and without the image's terms against taking it apart. The serial console uses a generic driver.)
 - [ ] **M8 Further:** storage, display, Android userspace; GPU/TPU only if information appears.
 
 M5 onward is weeks of work or more, and M7/M8 may stall on undocumented hardware. A full Android boot is not something I can promise.

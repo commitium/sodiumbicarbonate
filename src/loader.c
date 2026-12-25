@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static unsigned char *read_file(const char *path, size_t *len)
+unsigned char *read_file(const char *path, size_t *len)
 {
     FILE *f = fopen(path, "rb");
     unsigned char *data = NULL;

@@ -26,9 +26,9 @@ static bool rejected(uint32_t insn)
     struct cpu *cpu = &m.cpus[0];
 
     for (int i = 0; i < 31; i++)
-        cpu->x[i] = G6_RAM_BASE + 0x100000;
-    cpu->sp = G6_RAM_BASE + 0x100000;
-    cpu->pc = G6_RAM_BASE;
+        cpu->x[i] = board_virt.ram_base + 0x100000;
+    cpu->sp = board_virt.ram_base + 0x100000;
+    cpu->pc = board_virt.ram_base;
     cpu->el = 1;
     cpu->cpacr = 3 << 20;
     cpu->spsel = true;
@@ -40,7 +40,7 @@ int main(int argc, char **argv)
     unsigned long words = argc > 1 ? strtoul(argv[1], NULL, 0) : 300000;
     unsigned tested = 0, bad = 0;
 
-    if (!machine_init(&m, 1, 16 << 20, 1))
+    if (!machine_init(&m, &board_virt, 1, 16 << 20, 1))
         return 1;
     /* Random words, half of them near a known encoding. */
     for (unsigned long i = 0; i < words; i++) {

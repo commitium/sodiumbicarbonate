@@ -15,6 +15,7 @@
 enum psci_conduit { PSCI_NONE, PSCI_HVC, PSCI_SMC };
 
 struct machine {
+    const struct board *board;
     struct bus bus;
     struct gic gic;
     struct uart uart;
@@ -31,7 +32,8 @@ struct machine {
 };
 
 /* start_el also decides which exception levels exist: 1, 2 or 3. */
-bool machine_init(struct machine *m, unsigned ncpus, uint64_t ram_size, unsigned start_el);
+bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
+                  uint64_t ram_size, unsigned start_el);
 void machine_free(struct machine *m);
 /* Run until exit, a fatal error or the per-core instruction limit (0: none). */
 enum step_result machine_run(struct machine *m, uint64_t limit);
@@ -41,5 +43,8 @@ void machine_update_timers(struct cpu *cpu);
 
 /* Handle a firmware call; the result goes to x0. */
 enum step_result psci_call(struct cpu *cpu);
+
+/* Power a core up at entry, with context in x0. */
+void psci_start(struct cpu *cpu, uint64_t entry, uint64_t context);
 
 #endif

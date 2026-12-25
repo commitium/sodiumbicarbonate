@@ -11,7 +11,7 @@ struct cpu;
 struct machine;
 
 #define GIC_MAX_CPUS 8
-#define GIC_NIRQS 256       /* 32 private to each core, then shared */
+#define GIC_MAX_IRQS 992    /* 32 private to each core, then shared */
 
 #define GICD_SIZE 0x10000
 #define GICR_STRIDE 0x20000
@@ -32,17 +32,23 @@ struct gic_cpu {
 
 struct gic {
     struct machine *m;
+    unsigned nirqs;
     uint32_t ctlr;
-    struct gic_irq spi[GIC_NIRQS];
+    struct gic_irq spi[GIC_MAX_IRQS];
     struct gic_cpu cpu[GIC_MAX_CPUS];
 };
 
-void gic_init(struct gic *gic, struct machine *m);
+void gic_init(struct gic *gic, struct machine *m, unsigned nirqs);
 struct device gic_dist_device(struct gic *gic, uint64_t base);
 struct device gic_redist_device(struct gic *gic, uint64_t base, unsigned ncpus);
 
 /* Drive an interrupt input. cpu only matters for private interrupts (id < 32). */
 void gic_set_level(struct gic *gic, unsigned cpu, unsigned id, bool level);
+
+/* Is something pending for a core, whatever its interface is set to? */
+bool gic_wake_request(struct gic *gic, unsigned cpu);
+/* Forget the state of a core's interface, as when it loses power. */
+void gic_cpu_reset(struct gic *gic, unsigned cpu);
 
 /* ICC_* system registers; false if the register does not exist. */
 bool gic_cpu_read(struct cpu *cpu, unsigned key, uint64_t *v);

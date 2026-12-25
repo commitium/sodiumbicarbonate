@@ -36,7 +36,7 @@ static unsigned best(struct gic *gic, unsigned cpu, bool *group1, unsigned *prio
 
     *priority = 0x100;
     *group1 = false;
-    for (unsigned n = 0; n < GIC_NIRQS; n++) {
+    for (unsigned n = 0; n < gic->nirqs; n++) {
         const struct gic_irq *i = irq_at(gic, cpu, n);
 
         if (!i->enabled || i->active || !pending(i) || i->priority >= *priority ||
@@ -167,7 +167,7 @@ static bool irq_registers(struct gic *gic, unsigned cpu, bool private, uint64_t 
         first = (unsigned)(off & 0x7c) * 8;
         if (size != 4)
             return false;
-        if (first >= (private ? 32 : GIC_NIRQS) || (!private && first < 32)) {
+        if (first >= (private ? 32 : gic->nirqs) || (!private && first < 32)) {
             if (!write)
                 *v = 0;
         } else if (write) {
@@ -183,7 +183,7 @@ static bool irq_registers(struct gic *gic, unsigned cpu, bool private, uint64_t 
         for (unsigned k = 0; k < size; k++) {
             unsigned id = (unsigned)(off - 0x400) + k;
 
-            if (id >= (private ? 32 : GIC_NIRQS) || (!private && id < 32))
+            if (id >= (private ? 32 : gic->nirqs) || (!private && id < 32))
                 continue;
             if (write)
                 irq_at(gic, cpu, id)->priority = (uint8_t)(*v >> (8 * k)) & PRIORITY_MASK;
@@ -199,7 +199,7 @@ static bool irq_registers(struct gic *gic, unsigned cpu, bool private, uint64_t 
         for (unsigned k = 0; k < 16; k++) {
             unsigned id = first + k;
 
-            if (id >= (private ? 32 : GIC_NIRQS) || (!private && id < 32))
+            if (id >= (private ? 32 : gic->nirqs) || (!private && id < 32))
                 continue;
             if (!write)
                 *v |= (uint64_t)irq_at(gic, cpu, id)->edge << (2 * k + 1);
@@ -218,7 +218,7 @@ static bool irq_registers(struct gic *gic, unsigned cpu, bool private, uint64_t 
 
 static bool dist_access(struct gic *gic, uint64_t off, unsigned size, bool write, uint64_t *v)
 {
-    if (off >= 0x6100 && off < 0x6000 + 8 * GIC_NIRQS) {    /* routing */
+    if (off >= 0x6100 && off < 0x6000 + 8 * gic->nirqs) {    /* routing */
         struct gic_irq *i = &gic->spi[(off - 0x6000) / 8];
         unsigned shift = (off & 4) * 8;
 
@@ -244,7 +244,7 @@ static bool dist_access(struct gic *gic, uint64_t off, unsigned size, bool write
     switch (off) {
     case 0x0000: *v = gic->ctlr; break;
     case 0x0004:                    /* TYPER: No1N, A3V, 10-bit INTIDs, line count */
-        *v = 1 << 25 | 1 << 24 | 9 << 19 | (GIC_NIRQS / 32 - 1);
+        *v = 1 << 25 | 1 << 24 | 9 << 19 | (gic->nirqs / 32 - 1);
         break;
     case 0x0008: *v = 0x43b; break; /* IIDR: Arm */
     case 0xffe8: *v = 0x3b; break;  /* PIDR2: GICv3 */
@@ -315,10 +315,31 @@ static bool redist_write(void *opaque, uint64_t off, unsigned size, uint64_t v)
     return ok;
 }
 
-void gic_init(struct gic *gic, struct machine *m)
+bool gic_wake_request(struct gic *gic, unsigned cpu)
+{
+    unsigned priority;
+    bool group1;
+
+    return best(gic, cpu, &group1, &priority) != SPURIOUS;
+}
+
+void gic_cpu_reset(struct gic *gic, unsigned cpu)
+{
+    struct gic_cpu *c = &gic->cpu[cpu];
+
+    c->pmr = 0;
+    c->bpr0 = 2;
+    c->bpr1 = 3;
+    c->grpen0 = c->grpen1 = c->eoimode = false;
+    c->apr0 = c->apr1 = 0;
+    update_cpu(gic, cpu);
+}
+
+void gic_init(struct gic *gic, struct machine *m, unsigned nirqs)
 {
     memset(gic, 0, sizeof(*gic));
     gic->m = m;
+    gic->nirqs = nirqs;
     gic->ctlr = CTLR_ARE | CTLR_DS;
     for (unsigned i = 0; i < GIC_MAX_CPUS; i++) {
         gic->cpu[i].waker = 6;
@@ -363,7 +384,7 @@ static uint64_t acknowledge(struct gic *gic, unsigned cpu, bool group1)
 
 static void deactivate(struct gic *gic, unsigned cpu, unsigned id)
 {
-    if (id < GIC_NIRQS)
+    if (id < gic->nirqs)
         irq_at(gic, cpu, id)->active = false;
 }
 
@@ -372,7 +393,7 @@ static void end_of_interrupt(struct gic *gic, unsigned cpu, unsigned id, bool gr
     struct gic_cpu *c = &gic->cpu[cpu];
     uint32_t *apr = group1 ? &c->apr1 : &c->apr0;
 
-    if (id >= GIC_NIRQS)
+    if (id >= gic->nirqs)
         return;
     *apr &= *apr - 1;                   /* drop the highest active priority */
     if (!c->eoimode)

@@ -1,6 +1,9 @@
-/* SoC description: core layout and memory map. */
+/* SoC description: core layout, and the memory maps of the two boards. */
 #ifndef G6_SOC_H
 #define G6_SOC_H
+
+#include <stdbool.h>
+#include <stdint.h>
 
 enum core_type { CORE_C1_ULTRA, CORE_C1_PRO };
 
@@ -12,22 +15,32 @@ struct core_desc {
 #define G6_NCORES 7
 extern const struct core_desc g6_cores[G6_NCORES];
 
-/*
- * PLACEHOLDER memory map, not Tensor G6's. It matches QEMU's "virt" board so
- * that test programs run unchanged on both. The real addresses have to come
- * from the Pixel 11 device tree (milestone M7).
- */
-#define G6_GICD_BASE 0x08000000ull
-#define G6_GICR_BASE 0x080a0000ull
-#define G6_UART_BASE 0x09000000ull
-#define G6_RAM_BASE  0x40000000ull
-#define G6_RAM_DEFAULT_SIZE (512ull << 20)
+enum uart_kind { UART_PL011, UART_DW8250 };
 
-/* Interrupt IDs. */
+struct board {
+    const char *name;
+    uint64_t gicd, gicr;
+    unsigned nirqs;                 /* interrupt IDs, a multiple of 32 */
+    enum uart_kind uart_kind;
+    uint64_t uart;
+    unsigned uart_irq;
+    uint64_t ram_base, ram_size;    /* ram_size is only the default */
+    /* A range where unknown hardware reads as zero instead of faulting. */
+    uint64_t stub_base, stub_size;
+    bool firmware_smc;              /* PSCI always uses SMC */
+};
+
+/*
+ * "virt" has the addresses of QEMU's board of that name, so that test programs
+ * run unchanged on both. "pixel" has those of the Pixel 11, from Google's
+ * GPL-2.0 device tree sources for the Tensor G6 (malibu-*.dtsi).
+ */
+extern const struct board board_virt, board_pixel;
+
+/* Interrupt IDs of the timers. */
 #define G6_IRQ_CNTHP 26
 #define G6_IRQ_CNTV  27
 #define G6_IRQ_CNTPS 29
 #define G6_IRQ_CNTP  30
-#define G6_IRQ_UART  33
 
 #endif

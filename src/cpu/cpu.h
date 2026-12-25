@@ -84,6 +84,8 @@ struct cpu {
 
     bool irq_line, fiq_line;    /* driven by the interrupt controller */
     bool waiting;               /* in WFI */
+    bool powered_down;          /* by a PSCI suspend; resumes as follows */
+    uint64_t resume_entry, resume_context;
     bool online;
     bool yield;                 /* end this core's turn */
 

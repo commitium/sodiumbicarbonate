@@ -33,10 +33,16 @@ cat > root/init <<'INIT'
 #!/bin/sh
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
-mount -t devtmpfs dev /dev 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null || {     # Android kernels have none
+    mount -t tmpfs dev /dev
+    mknod /dev/console c 5 1
+    exec </dev/console >/dev/console 2>&1
+    mdev -s
+}
+tty=$(awk '{ print $NF }' /sys/class/tty/console/active)
 echo "Tensor G6 emulator: $(uname -srm), $(grep -c ^processor /proc/cpuinfo) cores"
 [ -x /autorun ] && /autorun
-exec setsid sh -c 'exec sh </dev/ttyAMA0 >/dev/ttyAMA0 2>&1'
+exec setsid sh -c "exec sh </dev/$tty >/dev/$tty 2>&1"
 INIT
 chmod +x root/init
 (cd root && find . | cpio -o -H newc -R 0:0 --quiet | gzip -9) > initramfs.gz

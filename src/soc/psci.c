@@ -16,6 +16,14 @@ enum {
 };
 #define CALL_64 0x40000000u     /* set in the 64-bit variants of a function ID */
 
+/* Power a core up: everything in it is lost. */
+void psci_start(struct cpu *cpu, uint64_t entry, uint64_t context)
+{
+    cpu_reset(cpu, cpu->m, cpu->index, entry, cpu->m->start_el);
+    gic_cpu_reset(&cpu->m->gic, cpu->index);
+    cpu->x[0] = context;
+}
+
 static struct cpu *find_cpu(struct machine *m, uint64_t affinity)
 {
     for (unsigned i = 0; i < m->ncpus; i++)
@@ -32,9 +40,28 @@ static int64_t cpu_on(struct machine *m, uint64_t affinity, uint64_t entry, uint
         return PSCI_INVALID_PARAMETERS;
     if (target->online)
         return PSCI_ALREADY_ON;
-    cpu_reset(target, m, target->index, entry, m->start_el);
-    target->x[0] = context;
+    psci_start(target, entry, context);
     target->online = true;
+    return PSCI_SUCCESS;
+}
+
+/*
+ * The power state is in the "extended" format on the Pixel, where bit 30 asks
+ * for power-down, and in the original one elsewhere, where bit 16 does.
+ */
+static int64_t cpu_suspend(struct cpu *cpu, uint64_t state, uint64_t entry, uint64_t context)
+{
+    bool down = state >> (cpu->m->board->firmware_smc ? 30 : 16) & 1;
+
+    if (!down) {
+        cpu->waiting = !cpu_irq_pending(cpu);
+    } else if (!gic_wake_request(&cpu->m->gic, cpu->index)) {
+        cpu->waiting = cpu->powered_down = true;
+        cpu->resume_entry = entry;
+        /* The core's timers stop as well. */
+        cpu->cntv_ctl = cpu->cntp_ctl = cpu->cnthp_ctl = cpu->cntps_ctl = 0;
+        cpu->resume_context = context;
+    }
     return PSCI_SUCCESS;
 }
 
@@ -57,8 +84,7 @@ enum step_result psci_call(struct cpu *cpu)
         cpu->yield = true;
         return STEP_OK;
     case CPU_SUSPEND_32: case CPU_SUSPEND_32 | CALL_64:
-        cpu->waiting = !cpu_irq_pending(cpu);
-        result = PSCI_SUCCESS;
+        result = cpu_suspend(cpu, cpu->x[1], cpu->x[2], cpu->x[3]);
         break;
     case AFFINITY_INFO_32: case AFFINITY_INFO_32 | CALL_64: {
         const struct cpu *target = find_cpu(m, cpu->x[1]);
@@ -77,8 +103,11 @@ enum step_result psci_call(struct cpu *cpu)
         return STEP_EXIT;
     case PSCI_FEATURES:
         switch ((uint32_t)cpu->x[1]) {
+        case CPU_SUSPEND_32: case CPU_SUSPEND_32 | CALL_64:
+            result = m->board->firmware_smc ? 2 : 0;    /* extended power states */
+            break;
         case PSCI_VERSION: case CPU_ON_32: case CPU_ON_32 | CALL_64: case CPU_OFF:
-        case CPU_SUSPEND_32: case CPU_SUSPEND_32 | CALL_64: case AFFINITY_INFO_32:
+        case AFFINITY_INFO_32:
         case AFFINITY_INFO_32 | CALL_64: case SYSTEM_OFF: case SYSTEM_RESET:
         case PSCI_FEATURES: case SMCCC_VERSION: case MIGRATE_INFO_TYPE:
             result = PSCI_SUCCESS;

@@ -11,16 +11,19 @@
 /* Exit statuses for emulator-side stops, distinct from small guest codes. */
 enum { EXIT_USAGE = 2, EXIT_FATAL = 120, EXIT_LIMIT = 122 };
 
+#define DTB_SPACE 0x200000     /* below the kernel */
+
 static struct termios saved_termios;
 
 static void usage(const char *argv0)
 {
     fprintf(stderr,
             "usage: %s [options] program.elf\n"
-            "       %s [options] -k Image [-i initramfs] [-c cmdline]\n"
+            "       %s [options] -k Image [-i initramfs] [-d dtb] [-c cmdline]\n"
             "  -k FILE  boot an arm64 Linux kernel Image\n"
             "  -i FILE  initial ramdisk\n"
-            "  -c TEXT  kernel command line (default: console=ttyAMA0)\n"
+            "  -d FILE  be a Pixel 11, with this Tensor G6 device tree (malibu-b0.dtb)\n"
+            "  -c TEXT  kernel command line \n"
             "  -s N     number of cores, 1 to %d\n"
             "  -m MB    memory size\n"
             "  -e EL    highest exception level, 1 to 3; execution starts there\n"
@@ -62,8 +65,10 @@ static void dump_regs(const struct cpu *cpu)
 }
 
 static bool setup_linux(struct machine *m, const char *kernel, const char *initrd,
-                        const char *cmdline, uint64_t *entry)
+                        const char *dtb_file, const char *cmdline, uint64_t *entry)
 {
+    uint8_t *dtb_ram;
+    size_t len;
     uint64_t end, initrd_start = 0, initrd_end = 0, dtb = m->bus.ram_base;
 
     if (!load_linux(&m->bus, kernel, entry, &end))
@@ -73,9 +78,20 @@ static bool setup_linux(struct machine *m, const char *kernel, const char *initr
         if (!load_blob(&m->bus, initrd, initrd_start, &initrd_end))
             return false;
     }
-    if (!fdt_build(m, bus_ram_ptr(&m->bus, dtb, 0x10000), 0x10000, cmdline,
-                   initrd_start, initrd_end)) {
-        fprintf(stderr, "the device tree does not fit\n");
+    dtb_ram = bus_ram_ptr(&m->bus, dtb, DTB_SPACE);
+    if (dtb_file) {
+        unsigned char *file = read_file(dtb_file, &len);
+
+        if (!file)
+            return false;
+        len = fdt_patch(m, file, len, dtb_ram, DTB_SPACE, cmdline, initrd_start, initrd_end);
+        free(file);
+    } else {
+        len = fdt_build(m, dtb_ram, DTB_SPACE, cmdline ? cmdline : "console=ttyAMA0",
+                        initrd_start, initrd_end);
+    }
+    if (!len) {
+        fprintf(stderr, "the device tree is damaged or does not fit\n");
         return false;
     }
     m->cpus[0].x[0] = dtb;
@@ -84,18 +100,20 @@ static bool setup_linux(struct machine *m, const char *kernel, const char *initr
 
 int main(int argc, char **argv)
 {
-    uint64_t limit = 0, raw_addr = G6_RAM_BASE + 0x200000, entry, ram = G6_RAM_DEFAULT_SIZE;
-    const char *kernel = NULL, *initrd = NULL, *cmdline = "console=ttyAMA0";
+    uint64_t limit = 0, raw_addr = 0, entry, ram = 0;
+    const char *kernel = NULL, *initrd = NULL, *cmdline = NULL, *dtb = NULL;
+    const struct board *board = &board_virt;
     unsigned cores = G6_NCORES, start_el = 1;
     bool regs = false, verbose = false;
     static struct machine m;
     enum step_result res;
     int opt, status;
 
-    while ((opt = getopt(argc, argv, "k:i:c:s:m:e:a:n:rv")) != -1) {
+    while ((opt = getopt(argc, argv, "k:i:d:c:s:m:e:a:n:rv")) != -1) {
         switch (opt) {
         case 'k': kernel = optarg; break;
         case 'i': initrd = optarg; break;
+        case 'd': dtb = optarg; board = &board_pixel; break;
         case 'c': cmdline = optarg; break;
         case 's': cores = (unsigned)strtoul(optarg, NULL, 0); break;
         case 'm': ram = strtoull(optarg, NULL, 0) << 20; break;
@@ -107,18 +125,22 @@ int main(int argc, char **argv)
         default: usage(argv[0]); return EXIT_USAGE;
         }
     }
-    if (optind + (kernel ? 0 : 1) != argc || cores < 1 || cores > G6_NCORES ||
+    if (!ram)
+        ram = board->ram_size;
+    if (!raw_addr)
+        raw_addr = board->ram_base + 0x200000;
+    if (optind + (kernel ? 0 : 1) != argc || (dtb && !kernel) || cores < 1 || cores > G6_NCORES ||
         start_el < 1 || start_el > 3 || ram < 16 << 20) {
         usage(argv[0]);
         return EXIT_USAGE;
     }
-    if (!machine_init(&m, cores, ram, start_el)) {
+    if (!machine_init(&m, board, cores, ram, start_el)) {
         fprintf(stderr, "cannot set up the machine\n");
         return 1;
     }
     m.verbose = verbose;
     m.semihosting = !kernel;
-    if (kernel ? !setup_linux(&m, kernel, initrd, cmdline, &entry)
+    if (kernel ? !setup_linux(&m, kernel, initrd, dtb, cmdline, &entry)
                : !load_image(&m.bus, argv[optind], raw_addr, &entry)) {
         machine_free(&m);
         return 1;

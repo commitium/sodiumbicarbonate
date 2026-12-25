@@ -10,25 +10,54 @@
 #define TICK_INTERVAL 1000000   /* between looks at the host terminal */
 #define ESCAPE 0x01             /* Ctrl-A, then x to quit */
 
-bool machine_init(struct machine *m, unsigned ncpus, uint64_t ram_size, unsigned start_el)
+/* Hardware that is there but not modelled: reads as zero, ignores writes. */
+static bool stub_read(void *opaque, uint64_t offset, unsigned size, uint64_t *value)
 {
-    struct device devices[3];
+    const struct machine *m = opaque;
 
-    *m = (struct machine){ .ncpus = ncpus, .start_el = start_el };
+    *value = 0;
+    if (m->verbose)
+        fprintf(stderr, "g6emu: unknown hardware: read%u  0x%08llx\n", size * 8,
+                (unsigned long long)(m->board->stub_base + offset));
+    return true;
+}
+
+static bool stub_write(void *opaque, uint64_t offset, unsigned size, uint64_t value)
+{
+    const struct machine *m = opaque;
+
+    if (m->verbose)
+        fprintf(stderr, "g6emu: unknown hardware: write%u 0x%08llx = 0x%llx\n", size * 8,
+                (unsigned long long)(m->board->stub_base + offset), (unsigned long long)value);
+    return true;
+}
+
+bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
+                  uint64_t ram_size, unsigned start_el)
+{
+    struct device devices[4];
+
+    *m = (struct machine){ .board = board, .ncpus = ncpus, .start_el = start_el };
     m->cpus = calloc(ncpus, sizeof(*m->cpus));
-    if (!m->cpus || !bus_init(&m->bus, G6_RAM_BASE, ram_size))
+    if (!m->cpus || !bus_init(&m->bus, board->ram_base, ram_size))
         return false;
     for (unsigned i = 0; i < ncpus; i++)
         cpu_reset(&m->cpus[i], m, i, 0, start_el);
-    gic_init(&m->gic, m);
-    uart_init(&m->uart, stdout, &m->gic, G6_IRQ_UART);
-    devices[0] = gic_dist_device(&m->gic, G6_GICD_BASE);
-    devices[1] = gic_redist_device(&m->gic, G6_GICR_BASE, ncpus);
-    devices[2] = uart_device(&m->uart, G6_UART_BASE);
-    for (unsigned i = 0; i < 3; i++)
+    gic_init(&m->gic, m, board->nirqs);
+    uart_init(&m->uart, board->uart_kind, stdout, &m->gic, board->uart_irq);
+    devices[0] = gic_dist_device(&m->gic, board->gicd);
+    devices[1] = gic_redist_device(&m->gic, board->gicr, ncpus);
+    devices[2] = uart_device(&m->uart, board->uart);
+    /* Last, so that it only gets what nothing else claims. */
+    devices[3] = (struct device){
+        .name = "stub", .base = board->stub_base, .size = board->stub_size, .opaque = m,
+        .read = stub_read, .write = stub_write,
+    };
+    for (unsigned i = 0; i < 4; i++)
         if (!bus_add_device(&m->bus, &devices[i]))
             return false;
-    m->psci = start_el == 1 ? PSCI_HVC : start_el == 2 ? PSCI_SMC : PSCI_NONE;
+    m->psci = start_el == 3 ? PSCI_NONE
+            : start_el == 2 || board->firmware_smc ? PSCI_SMC : PSCI_HVC;
     return true;
 }
 
@@ -133,6 +162,12 @@ enum step_result machine_run(struct machine *m, uint64_t limit)
 
             if (!c->online)
                 continue;
+            if (c->powered_down) {
+                if (!gic_wake_request(&m->gic, i))
+                    continue;
+                psci_start(c, c->resume_entry, c->resume_context);
+                c->online = true;
+            }
             if (c->waiting && !cpu_irq_pending(c))
                 continue;
             c->waiting = false;
