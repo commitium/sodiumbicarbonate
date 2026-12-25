@@ -13,7 +13,7 @@ const unsigned a64_nencodings = sizeof(a64_encodings) / sizeof(a64_encodings[0])
 /* Features this emulator implements. Keep in step with the ID registers. */
 static const char *const features[] = {
     "FEAT_FP", "FEAT_AdvSIMD", "FEAT_FP16", "FEAT_CRC32", "FEAT_LSE", "FEAT_LOR", "FEAT_RDM",
-    "FEAT_AES", "FEAT_SHA1", "FEAT_SHA256", "FEAT_SHA512", "FEAT_SHA3", "FEAT_DotProd",
+    "FEAT_AES", "FEAT_SHA1", "FEAT_SHA256", "FEAT_SHA512", "FEAT_SHA3", "FEAT_SM3", "FEAT_SM4", "FEAT_SVE_SM4", "FEAT_DotProd",
     "FEAT_FHM", "FEAT_FCMA", "FEAT_JSCVT", "FEAT_LRCPC", "FEAT_LRCPC2", "FEAT_FlagM",
     "FEAT_FlagM2", "FEAT_FRINTTS", "FEAT_SB", "FEAT_BF16", "FEAT_I8MM", "FEAT_DGH",
     "FEAT_XS", "FEAT_WFxT", "FEAT_HBC", "FEAT_MOPS", "FEAT_RAS", "FEAT_RPRFM",

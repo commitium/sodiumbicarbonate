@@ -27,6 +27,7 @@ struct board {
     uint64_t ram_base, ram_size;    /* ram_size is only the default */
     /* A range where unknown hardware reads as zero instead of faulting. */
     uint64_t stub_base, stub_size;
+    unsigned pa_bits;               /* physical address size: 40 or 48 */
     bool firmware_smc;              /* PSCI always uses SMC */
 };
 

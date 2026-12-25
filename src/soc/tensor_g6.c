@@ -17,6 +17,7 @@ const struct board board_virt = {
     .gicd = 0x08000000, .gicr = 0x080a0000, .nirqs = 256,
     .uart_kind = UART_PL011, .uart = 0x09000000, .uart_irq = 33,
     .ram_base = 0x40000000, .ram_size = 512ull << 20,
+    .pa_bits = 48,                  /* like QEMU; the cores really have 40 */
 };
 
 const struct board board_pixel = {
@@ -25,5 +26,6 @@ const struct board board_pixel = {
     .uart_kind = UART_DW8250, .uart = 0x3bdd6000, .uart_irq = 32 + 0x190,
     .ram_base = 0x80000000, .ram_size = 2048ull << 20,
     .stub_base = 0, .stub_size = 0x80000000,
+    .pa_bits = 40,
     .firmware_smc = true,
 };

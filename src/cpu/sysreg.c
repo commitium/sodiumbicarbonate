@@ -31,22 +31,23 @@ static uint64_t id_register(const struct cpu *cpu, unsigned key)
                1 << 16 | (levels >= 3) << 12 | (levels >= 2) << 8 | 1 << 4 | 1;
     case SR(3, 0, 0, 4, 1):         /* ID_AA64PFR1: SME MTE SSBS BT */
         return 2 << 24 | 3 << 8 | 2 << 4 | 1;
-    case SR(3, 0, 0, 4, 4):         /* ID_AA64ZFR0: I8MM SHA3 BF16 BitPerm AES SVE2 */
-        return 1ull << 44 | 1ull << 32 | 1 << 20 | 1 << 16 | 2 << 4 | 1;
+    case SR(3, 0, 0, 4, 4):         /* ID_AA64ZFR0: I8MM SM4 SHA3 BF16 BitPerm AES SVE2 */
+        return 1ull << 44 | 1ull << 40 | 1ull << 32 | 1 << 20 | 1 << 16 | 2 << 4 | 1;
     case SR(3, 0, 0, 4, 5):         /* ID_AA64SMFR0: SME2 I16I64 F64F64 I16I32 I8I32 F16F32 B16F32 BI32I32 F32F32 */
         return 1ull << 56 | 15ull << 52 | 1ull << 48 | 5ull << 44 | 15ull << 36 | 15ull << 32;
     case SR(3, 0, 0, 5, 0):         /* ID_AA64DFR0: two breakpoints, two watchpoints */
         return 1 << 20 | 1 << 12 | 6;
     case SR(3, 0, 0, 6, 0):         /* ID_AA64ISAR0 */
-        return 2ull << 56 | 2ull << 52 | 1ull << 48 | 1ull << 44 | 1ull << 32 | 1ull << 28 |
+        return 2ull << 56 | 2ull << 52 | 1ull << 48 | 1ull << 44 | 1ull << 40 | 1ull << 36 |
+               1ull << 32 | 1ull << 28 |
                2 << 20 | 1 << 16 | 2 << 12 | 1 << 8 | 2 << 4;
     case SR(3, 0, 0, 6, 1):         /* ID_AA64ISAR1 */
         return 1ull << 56 | 1ull << 52 | 1ull << 48 | 1ull << 44 | 1ull << 36 | 1ull << 32 |
                2 << 20 | 1 << 16 | 1 << 12 | 2;
     case SR(3, 0, 0, 6, 2):         /* ID_AA64ISAR2: BC MOPS APA3 GPA3 WFxT */
         return 1 << 20 | 1 << 16 | 5 << 12 | 1 << 8 | 2;
-    case SR(3, 0, 0, 7, 0):         /* ID_AA64MMFR0: 4K, 16K, 64K, 16-bit ASID, 48-bit PA */
-        return 1 << 20 | 2 << 4 | 5;
+    case SR(3, 0, 0, 7, 0):         /* ID_AA64MMFR0: 4K, 16K, 64K, 16-bit ASID, PA size */
+        return 1 << 20 | 2 << 4 | (cpu->m->board->pa_bits == 40 ? 2 : 5);
     case SR(3, 0, 0, 7, 1):         /* ID_AA64MMFR1: ETS XNX PAN LO HPDS VMID HAFDBS */
         return 1ull << 36 | 1ull << 28 | 2 << 20 | 1 << 16 | 1 << 12 | 2 << 4 | 2;
     case SR(3, 0, 0, 7, 2):         /* ID_AA64MMFR2: E0PD BBM TTL IDS AT UAO CnP */

@@ -1014,6 +1014,14 @@ static const struct sve_op simd_indexed_ops[] = {
     { "bfmlalt", { NULL }, 0, 0x4fc0f000 }, { NULL }
 };
 
+static enum step_result sm4_key(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
+{
+    (void)op;
+    return each_segment(cpu, exec_crypto, 0xce60c800 | (insn & 0x1f03ff),
+                        bits(insn, 20, 16));
+}
+static const struct sve_op sm4_key_ops[] = { { "sm4ekey", { NULL } }, { NULL } };
+
 static enum step_result aes(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
     unsigned rd = bits(insn, 4, 0), rn = op->arg & 0x2000 ? rd : bits(insn, 9, 5);
@@ -1021,7 +1029,8 @@ static enum step_result aes(struct cpu *cpu, uint32_t insn, const struct sve_op 
     return each_segment(cpu, exec_crypto, (uint32_t)op->arg | rn << 5 | rd, rd);
 }
 static const struct sve_op aes_ops[] = {
-    { "aese", { NULL }, 0, 0x4e284800 }, { "aesd", { NULL }, 0, 0x4e285800 }, { NULL }
+    { "aese", { NULL }, 0, 0x4e284800 }, { "aesd", { NULL }, 0, 0x4e285800 },
+    { "sm4e", { NULL }, 0, (int)0xcec08400 }, { NULL }
 };
 static const struct sve_op aesmc_ops[] = {
     { "aesmc", { NULL }, 0, 0x4e286800 }, { "aesimc", { NULL }, 0, 0x4e287800 }, { NULL }
@@ -1180,7 +1189,7 @@ const struct sve_family sve_int_families[] = {
     { "z_zzzi_d", dot_indexed, dot_ops }, { "z_zzz_", cdot_vectors, cdot_ops },
     { "z_zzzi_s", cdot_indexed, cdot_ops }, { "z_zzzi_d", cdot_indexed, cdot_ops },
     { "z_zzz_", as_simd, simd_ops }, { "z_zzzi_", as_simd_indexed, simd_indexed_ops },
-    { "z_zz_", aes, aes_ops }, { "z_z_", aes, aesmc_ops }, { "z_zz_", vectors, bit_ops },
+    { "z_zz_", sm4_key, sm4_key_ops }, { "z_zz_", aes, aes_ops }, { "z_z_", aes, aesmc_ops }, { "z_zz_", vectors, bit_ops },
     { "z_zz_", rax1, rax1_ops }, { "z_p_zz_", histcnt, histcnt_ops },
     { "z_zz_", histseg, histseg_ops }, { "r_p_z_", reduce, reduce_ops },
     { NULL }

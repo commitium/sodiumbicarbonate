@@ -1,4 +1,5 @@
 #include "mem/mmu.h"
+#include "soc/machine.h"
 
 #include "cpu/internal.h"
 
@@ -34,11 +35,12 @@ static bool stage2_enabled(const struct cpu *cpu, enum mmu_idx idx)
 }
 
 /* Output address limits by encoded physical address size. */
-static unsigned pa_bits(unsigned ps)
+static unsigned pa_bits(const struct cpu *cpu, unsigned ps)
 {
     static const unsigned sizes[] = { 32, 36, 40, 42, 44, 48, 48, 48 };
+    unsigned implemented = cpu->m->board->pa_bits;
 
-    return sizes[ps & 7];
+    return sizes[ps & 7] < implemented ? sizes[ps & 7] : implemented;
 }
 
 /* Read a descriptor from RAM. Tables in device memory are not supported. */
@@ -101,7 +103,7 @@ static bool walk_stage2(struct cpu *cpu, uint64_t ipa, enum access acc, bool use
     uint64_t vtcr = cpu->vtcr, table, desc, *p, set_dirty = 0;
     unsigned t0sz = vtcr & 0x3f, tg = vtcr >> 14 & 3, sl0 = vtcr >> 6 & 3;
     unsigned gran = tg == 0 ? 12 : tg == 1 ? 16 : 14, stride = gran - 3;
-    unsigned bits_in = 64 - t0sz, ps = pa_bits(vtcr >> 16 & 7), shift, xn;
+    unsigned bits_in = 64 - t0sz, ps = pa_bits(cpu, vtcr >> 16 & 7), shift, xn;
     int level = gran == 12 ? 2 - (int)sl0 : 3 - (int)sl0;
 
     cpu->fault.stage2 = true;
@@ -204,7 +206,7 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
         if (el == 1 && user && (tcr >> 55 & 1))     /* E0PD0 */
             epd = true;
     }
-    ps = pa_bits((unsigned)(tcr >> (el == 1 ? 32 : 16)) & 7);
+    ps = pa_bits(cpu, (unsigned)(tcr >> (el == 1 ? 32 : 16)) & 7);
     ha = tcr >> (el == 1 ? 39 : 21) & 1;
     hd = tcr >> (el == 1 ? 40 : 22) & 1;
     if (!gran)
@@ -358,7 +360,7 @@ static bool translate(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_id
         unsigned tbi = cpu->tcr[el] >> (el != 1 ? 20 : va >> 55 & 1 ? 38 : 37) & 1;
 
         w->pa = tbi ? va & ones(56) : va;
-        if (w->pa >> 48) {
+        if (w->pa >> cpu->m->board->pa_bits) {
             cpu->fault.fsc = FSC_ADDR_SIZE;
             return false;
         }
