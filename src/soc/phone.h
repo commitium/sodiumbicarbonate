@@ -12,6 +12,7 @@
 #include "soc/smmu.h"
 #include "soc/spmi.h"
 #include "soc/sst.h"
+#include "soc/thermal.h"
 #include "soc/ufs.h"
 #include "tree.h"
 

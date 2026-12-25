@@ -65,6 +65,17 @@ static unsigned levels_of(const struct part *p)
 enum { GET_FREQUENCIES = 3 };
 enum { GET_PARTS = 0, GET_PART = 1, GET_LEVELS = 2 };
 
+unsigned frequencies_of(const char *part, unsigned level, unsigned *mhz)
+{
+    for (unsigned i = 0; i < NPARTS; i++) {
+        if (strcmp(parts[i].name, part))
+            continue;
+        *mhz = level < MAX_LEVELS ? parts[i].mhz[level] : 0;
+        return levels_of(&parts[i]);
+    }
+    return 0;
+}
+
 static uint32_t level(const struct part *p, unsigned i)
 {
     return i < levels_of(p) ? p->mhz[i] | 1u << 14 | (1000 - 25 * i) << 16 : 0;     /* MHz, valid, mV */

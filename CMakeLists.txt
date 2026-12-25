@@ -26,6 +26,7 @@ add_library(g6core STATIC
   src/soc/gicv.c
   src/soc/psci.c
   src/soc/frequencies.c
+  src/soc/thermal.c
   src/soc/gia.c
   src/soc/mailbox.c
   src/soc/cpm.c

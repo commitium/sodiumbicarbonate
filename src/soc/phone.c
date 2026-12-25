@@ -360,8 +360,9 @@ static void power_written(void *phone, unsigned node, uint64_t value)
 static bool add_frequencies(struct phone *p)
 {
     struct device levels = frequencies_levels(&p->frequencies), cores = frequencies_cores(&p->frequencies), votes;
+    struct device temperatures = thermal_tables();
 
-    return add(p, &levels) && add(p, &cores) &&
+    return add(p, &levels) && add(p, &cores) && add(p, &temperatures) &&
            (!frequencies_votes(&p->frequencies, &p->tree, &votes) || add(p, &votes));
 }
 
