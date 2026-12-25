@@ -31,6 +31,7 @@ static void usage(const char *argv0)
             "  -a ADDR  load address for raw binaries\n"
             "  -n N     stop after N ticks\n"
             "  -V BITS  longest SVE vectors, 128 to 512 (these cores have 128)\n"
+            "  -j       a host thread for each core: faster, but no two runs are the same\n"
             "  -r       print registers on exit\n"
             "  -v       report undefined instructions and unmapped accesses\n"
             "In a terminal, Ctrl-A x quits.\n", argv0, argv0, G6_NCORES);
@@ -106,12 +107,12 @@ int main(int argc, char **argv)
     const char *kernel = NULL, *initrd = NULL, *cmdline = NULL, *dtb = NULL, *disk = NULL;
     const struct board *board = &board_virt;
     unsigned cores = G6_NCORES, start_el = 1, max_vl = 16;
-    bool regs = false, verbose = false;
+    bool regs = false, verbose = false, threads = false;
     static struct machine m;
     enum step_result res;
     int opt, status;
 
-    while ((opt = getopt(argc, argv, "k:i:b:d:c:s:m:e:a:n:V:rv")) != -1) {
+    while ((opt = getopt(argc, argv, "k:i:b:d:c:s:m:e:a:n:V:jrv")) != -1) {
         switch (opt) {
         case 'k': kernel = optarg; break;
         case 'i': initrd = optarg; break;
@@ -124,6 +125,7 @@ int main(int argc, char **argv)
         case 'a': raw_addr = strtoull(optarg, NULL, 0); break;
         case 'n': limit = strtoull(optarg, NULL, 0); break;
         case 'V': max_vl = (unsigned)strtoul(optarg, NULL, 0) / 8; break;
+        case 'j': threads = true; break;
         case 'r': regs = true; break;
         case 'v': verbose = true; break;
         default: usage(argv[0]); return EXIT_USAGE;
@@ -145,6 +147,7 @@ int main(int argc, char **argv)
     }
     m.verbose = verbose;
     m.max_vl = max_vl;
+    m.threaded = threads;
     m.semihosting = !kernel;
     if (kernel ? !setup_linux(&m, kernel, initrd, dtb, cmdline, &entry)
                : !load_image(&m.bus, argv[optind], raw_addr, &entry)) {

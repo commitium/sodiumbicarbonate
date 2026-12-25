@@ -99,7 +99,7 @@ static uint64_t tweak_inv_shuffle(uint64_t v)
     return r;
 }
 
-static uint64_t compute_pac(uint64_t data, uint64_t modifier, struct pauth_key key)
+static uint64_t qarma3(uint64_t data, uint64_t modifier, struct pauth_key key)
 {
     static const uint64_t rc[] = { 0, 0x13198a2e03707344ull, 0xa4093822299f31d0ull };
     uint64_t k0 = key.hi, k1 = key.lo, tweak = modifier, v = data ^ k0;
@@ -125,6 +125,18 @@ static uint64_t compute_pac(uint64_t data, uint64_t modifier, struct pauth_key k
         v ^= rc[ROUNDS - i] ^ k1 ^ tweak ^ ALPHA;
     }
     return v ^ modk0;
+}
+
+static uint64_t compute_pac(struct cpu *cpu, uint64_t data, uint64_t modifier, enum pauth_kind k)
+{
+    struct pauth_key key = cpu->pauth_keys[k];
+    uint64_t hash = (data ^ modifier << 7 ^ (uint64_t)k << 5) * 0x9e3779b97f4a7c15ull;
+    struct pauth_result *r = &cpu->pauth_cache[hash >> 32 & (PAUTH_CACHE - 1)];
+
+    /* An entry of zeros is not a result: it would claim that QARMA3 maps zeros to zero. */
+    if (r->data != data || r->modifier != modifier || r->key.lo != key.lo || r->key.hi != key.hi || !r->code)
+        *r = (struct pauth_result){ data, modifier, qarma3(data, modifier, key), key };
+    return r->code;
 }
 
 /* The bits of a pointer that hold its code: [54:low], and [63:56] without a tag. */
@@ -161,12 +173,12 @@ static uint64_t strip(uint64_t ptr, struct layout l)
     return ptr >> 55 & 1 ? ptr | code_mask(l) : ptr & ~code_mask(l);
 }
 
-static uint64_t add_pac(const struct cpu *cpu, uint64_t ptr, uint64_t modifier, enum pauth_kind k)
+static uint64_t add_pac(struct cpu *cpu, uint64_t ptr, uint64_t modifier, enum pauth_kind k)
 {
     struct layout l = pointer_layout(cpu, ptr, k >= PAUTH_DA);
     uint64_t mask = code_mask(l), sign = ptr >> (l.tagged ? 55 : 63) & 1;
     uint64_t extended = (ptr & ~mask) | (sign ? mask : 0);
-    uint64_t pac = compute_pac(extended, modifier, cpu->pauth_keys[k]) ^ ptr;
+    uint64_t pac = compute_pac(cpu, extended, modifier, k) ^ ptr;
     uint64_t code = mask & ~(1ull << 55);
 
     /* Bit 55 keeps the half of the address space the pointer belongs to. */
@@ -179,7 +191,7 @@ static bool authenticate(struct cpu *cpu, uint64_t ptr, uint64_t modifier, enum 
 {
     struct layout l = pointer_layout(cpu, ptr, k >= PAUTH_DA);
     uint64_t code = code_mask(l) & ~(1ull << 55);
-    uint64_t pac = compute_pac(strip(ptr, l), modifier, cpu->pauth_keys[k]);
+    uint64_t pac = compute_pac(cpu, strip(ptr, l), modifier, k);
 
     uint64_t plain = ptr ^ (pac & code);
 
@@ -241,7 +253,7 @@ bool pauth_generic(struct cpu *cpu, uint64_t data, uint64_t modifier, uint64_t *
 {
     if (trapped(cpu))
         return false;
-    *result = compute_pac(data, modifier, cpu->pauth_keys[PAUTH_GA]) & ~0xffffffffull;
+    *result = compute_pac(cpu, data, modifier, PAUTH_GA) & ~0xffffffffull;
     return true;
 }
 

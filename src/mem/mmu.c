@@ -46,7 +46,14 @@ static unsigned pa_bits(const struct cpu *cpu, unsigned ps)
 /* Read a descriptor from RAM. Tables in device memory are not supported. */
 static uint64_t *descriptor(struct cpu *cpu, uint64_t pa)
 {
-    return bus_ram_ptr(cpu->bus, pa, 8);
+    return bus_ram_ptr(cpu->bus, pa & ~7ull, 8);
+}
+
+/* Set flags in a descriptor. False if somebody else has changed it. */
+static bool update_descriptor(uint64_t *p, uint64_t old, uint64_t new)
+{
+    return old == new ||
+           __atomic_compare_exchange_n(p, &old, new, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
 /* Stage 2 MemAttr[3:0] in the format of MAIR_ELx, without FEAT_S2FWB. */
@@ -104,6 +111,7 @@ static bool walk_stage2(struct cpu *cpu, uint64_t ipa, enum access acc, bool use
     unsigned t0sz = vtcr & 0x3f, tg = vtcr >> 14 & 3, sl0 = vtcr >> 6 & 3;
     unsigned gran = tg == 0 ? 12 : tg == 1 ? 16 : 14, stride = gran - 3;
     unsigned bits_in = 64 - t0sz, ps = pa_bits(cpu, vtcr >> 16 & 7), shift, xn;
+    const struct walk before = *w;
     int level = gran == 12 ? 2 - (int)sl0 : 3 - (int)sl0;
 
     cpu->fault.stage2 = true;
@@ -126,7 +134,7 @@ static bool walk_stage2(struct cpu *cpu, uint64_t ipa, enum access acc, bool use
             cpu->fault.fsc = FSC_EXTERNAL_WALK + (unsigned)level;
             return false;
         }
-        desc = *p;
+        desc = __atomic_load_n(p, __ATOMIC_RELAXED);
         if (!(desc & 1) || (level == 3 && !(desc & 2))) {
             cpu->fault.fsc = FSC_TRANSLATION + (unsigned)level;
             return false;
@@ -166,8 +174,10 @@ static bool walk_stage2(struct cpu *cpu, uint64_t ipa, enum access acc, bool use
         cpu->fault.fsc = FSC_PERMISSION + (unsigned)level;
         return false;
     }
-    if (!w->probe)
-        *p |= 1ull << 10 | set_dirty;       /* accessed, and maybe dirty */
+    if (!w->probe && !update_descriptor(p, desc, desc | 1ull << 10 | set_dirty)) {  /* accessed, maybe dirty */
+        *w = before;
+        return walk_stage2(cpu, ipa, acc, user, w);
+    }
     cpu->fault.stage2 = false;
     return true;
 }
@@ -182,6 +192,8 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
     bool table_ro = false, table_nouser = false, table_xn = false, table_pxn = false;
     bool uxn, pxn, user_ok, priv_w, set_af, set_dirty;
     uint64_t entry_ipa;
+    const struct walk before = *w;
+    const uint64_t whole = va;
     int level;
 
     if (upper) {
@@ -250,7 +262,7 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
             cpu->fault.fsc = FSC_EXTERNAL_WALK + (unsigned)level;
             return false;
         }
-        desc = *p;
+        desc = __atomic_load_n(p, __ATOMIC_RELAXED);
         if (!(desc & 1) || (level == 3 && !(desc & 2)) ||
             (level < (gran == 12 ? 1 : 2) && !(desc & 2))) {
             cpu->fault.fsc = FSC_TRANSLATION + (unsigned)level;
@@ -338,12 +350,12 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
             return false;
         cpu->fault = saved;
     }
-    if (set_af)
-        *p |= 1ull << 10;
-    if (set_dirty) {
-        *p &= ~(1ull << 7);             /* record the page as dirty */
-        w->clean = false;
+    if (!update_descriptor(p, desc, (desc | (uint64_t)set_af << 10) & ~((uint64_t)set_dirty << 7))) {
+        *w = before;
+        return walk_stage1(cpu, whole, acc, idx, w);
     }
+    if (set_dirty)
+        w->clean = false;               /* it is recorded as dirty now */
     return true;
 }
 
@@ -435,10 +447,7 @@ static bool tags_match(struct cpu *cpu, const struct tlb_entry *e, uint64_t va, 
     return true;
 }
 
-/*
- * Drop an ignored top byte, so that the TLB only holds canonical addresses and
- * invalidation by address finds them. Tagged pointers miss the inline lookup.
- */
+/* Drop an ignored top byte. */
 static uint64_t canonical(const struct cpu *cpu, uint64_t va, enum mmu_idx idx)
 {
     unsigned el = regime_el(idx);
@@ -449,23 +458,34 @@ static uint64_t canonical(const struct cpu *cpu, uint64_t va, enum mmu_idx idx)
     return el == 1 ? (uint64_t)sext(va, 56) : va & ones(56);
 }
 
+static void retag(uint64_t *tag, uint64_t page)
+{
+    if (*tag != TLB_INVALID)
+        *tag = page | (*tag & TLB_CHECKED);
+}
+
 static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
                                 enum mmu_idx idx, bool unaligned)
 {
-    uint64_t page = canonical(cpu, va, idx) & ~PAGE_MASK_4K;
+    uint64_t page = canonical(cpu, va, idx) & ~PAGE_MASK_4K, addressed = va & ~PAGE_MASK_4K;
     struct tlb_entry *e = &cpu->tlb[idx][(va >> 12) & (TLB_SIZE - 1)];
     struct walk w = { .unaligned = unaligned };
 
-    if ((e->normal || !unaligned) &&
-        ((acc == ACC_READ ? e->tag_r : acc == ACC_WRITE ? e->tag_w : e->tag_x) &
-         ~TLB_CHECKED) == page)
+    if (e->page == page && (e->normal || !unaligned) &&
+        (acc == ACC_READ ? e->tag_r : acc == ACC_WRITE ? e->tag_w : e->tag_x) != TLB_INVALID) {
+        /* Perhaps with another top byte: the inline lookups will expect it from now on. */
+        retag(&e->tag_r, addressed);
+        retag(&e->tag_w, addressed);
+        retag(&e->tag_x, addressed);
         return e;
+    }
     if (!translate(cpu, va, acc, idx, &w))
         return NULL;
     w.pa &= ~PAGE_MASK_4K;
-    e->tag_r = w.r ? page : TLB_INVALID;
-    e->tag_w = w.w && !w.clean ? page : TLB_INVALID;
-    e->tag_x = w.x ? page : TLB_INVALID;
+    e->page = page;
+    e->tag_r = w.r ? addressed : TLB_INVALID;
+    e->tag_w = w.w && !w.clean ? addressed : TLB_INVALID;
+    e->tag_x = w.x ? addressed : TLB_INVALID;
     if (!(cpu->sctlr[regime_el(idx)] & SCTLR_M)) {
         /* With the MMU off, fetches are Normal but data is Device. */
         if (acc == ACC_FETCH)
@@ -474,8 +494,10 @@ static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
             e->tag_x = TLB_INVALID;
     }
     if (w.tagged && tag_check_mode(cpu, idx)) {
-        e->tag_r |= TLB_CHECKED;
-        e->tag_w |= TLB_CHECKED;
+        if (e->tag_r != TLB_INVALID)
+            e->tag_r |= TLB_CHECKED;
+        if (e->tag_w != TLB_INVALID)
+            e->tag_w |= TLB_CHECKED;
     }
     e->tagged = w.tagged;
     e->pa = w.pa;
@@ -496,7 +518,7 @@ struct tlb_entry *mmu_lookup(struct cpu *cpu, uint64_t va, enum access acc, enum
 
 static void drop(struct tlb_entry *e)
 {
-    e->tag_r = e->tag_w = e->tag_x = TLB_INVALID;
+    e->tag_r = e->tag_w = e->tag_x = e->page = TLB_INVALID;
 }
 
 void mmu_flush(struct cpu *cpu)
@@ -527,6 +549,19 @@ void mmu_flush_va(struct cpu *cpu, uint64_t va)
     for (unsigned i = 0; i < NUM_IDX; i++)
         drop(&cpu->tlb[i][(va >> 12) & (TLB_SIZE - 1)]);
     cpu->fetch_va = TLB_INVALID;
+}
+
+void mmu_serve_flush(struct cpu *cpu)
+{
+    pthread_spin_lock(&cpu->flush_lock);
+    if (cpu->nflush > FLUSH_MAX)
+        mmu_flush(cpu);
+    else
+        for (unsigned i = 0; i < cpu->nflush; i++)
+            mmu_flush_va(cpu, cpu->flush[i]);
+    cpu->nflush = 0;
+    cpu_set_line(cpu, LINE_FLUSH, false);       /* last: the others wait for this */
+    pthread_spin_unlock(&cpu->flush_lock);
 }
 
 static bool misaligned(struct cpu *cpu, uint64_t va, enum access acc)
@@ -560,6 +595,7 @@ bool mem_load_slow(struct cpu *cpu, uint64_t va, unsigned size, void *out, enum 
     struct tlb_entry *e;
     unsigned off = va & PAGE_MASK_4K, first = 4096 - off;
     uint64_t v;
+    bool done;
 
     if (alignment_checked(cpu, va, size, idx))
         return misaligned(cpu, va, ACC_READ);
@@ -585,13 +621,16 @@ bool mem_load_slow(struct cpu *cpu, uint64_t va, unsigned size, void *out, enum 
     if (!tags_match(cpu, e, va, size, ACC_READ, idx))
         return false;
     if (e->host) {
-        memcpy(out, e->host + off, size);
+        copy_from_ram(out, e->host + off, size);
         return true;
     }
     for (unsigned i = 0; i < size; i += 8) {
         unsigned n = size - i < 8 ? size : 8;
 
-        if (!bus_read(cpu->bus, e->pa + off + i, n, &v))
+        machine_lock(cpu->m);
+        done = bus_read(cpu->bus, e->pa + off + i, n, &v);
+        machine_unlock(cpu->m);
+        if (!done)
             return bus_failed(cpu, va, ACC_READ);
         memcpy((uint8_t *)out + i, &v, n);
     }
@@ -603,6 +642,7 @@ bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
 {
     struct tlb_entry *e;
     unsigned off = va & PAGE_MASK_4K, first = 4096 - off;
+    bool done;
 
     if (alignment_checked(cpu, va, size, idx))
         return misaligned(cpu, va, ACC_WRITE);
@@ -628,7 +668,7 @@ bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
     if (!tags_match(cpu, e, va, size, ACC_WRITE, idx))
         return false;
     if (e->host) {
-        memcpy(e->host + off, in, size);
+        copy_to_ram(e->host + off, in, size);
         return true;
     }
     for (unsigned i = 0; i < size; i += 8) {
@@ -636,7 +676,10 @@ bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
         uint64_t v = 0;
 
         memcpy(&v, (const uint8_t *)in + i, n);
-        if (!bus_write(cpu->bus, e->pa + off + i, n, v))
+        machine_lock(cpu->m);
+        done = bus_write(cpu->bus, e->pa + off + i, n, v);
+        machine_unlock(cpu->m);
+        if (!done)
             return bus_failed(cpu, va, ACC_WRITE);
     }
     return true;

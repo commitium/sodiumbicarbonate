@@ -1322,7 +1322,7 @@ bool sve_enabled(struct cpu *cpu, bool registers_only)
 /* When an instruction traps, reserved encodings are still undefined; only running them tells. */
 static bool reserved(const struct cpu *cpu, uint32_t insn, const struct found *f)
 {
-    static struct cpu copy;
+    static _Thread_local struct cpu copy;
 
     if (!f->run || f->accesses)
         return false;
@@ -1333,8 +1333,8 @@ static bool reserved(const struct cpu *cpu, uint32_t insn, const struct found *f
 
 enum step_result exec_sve(struct cpu *cpu, uint32_t insn)
 {
-    static struct { uint32_t insn; const struct found *f; } cache[4096];
-    static struct found *found;             /* for each row of the table */
+    static _Thread_local struct { uint32_t insn; const struct found *f; } cache[4096];
+    static _Thread_local struct found *found;           /* for each row of the table */
     static const struct found missing = { .known = true };
     unsigned slot = (insn * 0x9e3779b1u) >> 20;
     const struct found *f;

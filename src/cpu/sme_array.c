@@ -39,8 +39,8 @@ static bool starts(const char **s, const char *prefix)
 /* For example FMLAL_ZA_ZZW_2x2 or SMOPA_ZA32_PP_ZZ_16, in lower case. */
 const struct sme_array *sme_parse_array(const char *name)
 {
-    static struct sme_array parsed[400];
-    static unsigned count;
+    static _Thread_local struct sme_array parsed[400];
+    static _Thread_local unsigned count;
     struct sme_array a = { .regs = 1, .es = 2, .ways = 1 };
     const char *s = name, *form = strchr(name, '_');
     bool to32 = starts(&form, "_za32_"), all;

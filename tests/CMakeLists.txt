@@ -101,6 +101,8 @@ guest_c_program(pauth pauth.c)
 guest_test(pauth)
 guest_c_program(multicore multicore.c)
 guest_test(multicore 1 7)
+add_test(NAME multicore_threads COMMAND sh -c
+  "$<TARGET_FILE:g6emu> -s 7 multicore.elf > turns; $<TARGET_FILE:g6emu> -j -s 7 multicore.elf | diff turns -")
 
 guest_program(known ${ASM_DIR}/known.S)
 add_test(NAME known COMMAND sh -c
@@ -141,6 +143,9 @@ add_custom_target(linux_programs ALL DEPENDS regs kvm mte_user sme_user perf_use
 if(EXISTS ${G6_LINUX_DIR}/Image)
   add_test(NAME linux COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
            ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+  add_test(NAME linux_threads COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
+           ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(linux_threads PROPERTIES ENVIRONMENT OPTIONS=-j)
 else()
   message(STATUS "No Linux image in ${G6_LINUX_DIR}: the boot test is left out")
 endif()
@@ -148,6 +153,9 @@ set(G6_PIXEL_DIR ${CMAKE_SOURCE_DIR}/images/pixel CACHE PATH "output of tools/ge
 if(EXISTS ${G6_LINUX_DIR}/Image AND EXISTS ${G6_PIXEL_DIR}/Image)
   add_test(NAME pixel_linux COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
            ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR} ${G6_PIXEL_DIR})
+  add_test(NAME pixel_linux_threads COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
+           ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR} ${G6_PIXEL_DIR})
+  set_tests_properties(pixel_linux_threads PROPERTIES ENVIRONMENT OPTIONS=-j)
 else()
   message(STATUS "No Pixel kernel in ${G6_PIXEL_DIR}: its boot test is left out")
 endif()

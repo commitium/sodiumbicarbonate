@@ -40,6 +40,7 @@ struct gic {
     unsigned nirqs;
     uint32_t ctlr;
     struct gic_irq spi[GIC_MAX_IRQS];
+    uint64_t candidates[(GIC_MAX_IRQS + 63) / 64];  /* shared ones: enabled, pending, not active */
     struct gic_cpu cpu[GIC_MAX_CPUS];
 };
 

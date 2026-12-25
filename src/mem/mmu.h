@@ -2,6 +2,7 @@
 #ifndef G6_MMU_H
 #define G6_MMU_H
 
+#include <immintrin.h>
 #include <string.h>
 
 #include "cpu/cpu.h"
@@ -16,6 +17,53 @@ struct tlb_entry *mmu_lookup(struct cpu *cpu, uint64_t va, enum access acc, enum
 void mmu_flush(struct cpu *cpu);
 void mmu_flush_nonglobal(struct cpu *cpu);
 void mmu_flush_va(struct cpu *cpu, uint64_t va);
+
+/* Handle what other cores asked for with LINE_FLUSH. */
+void mmu_serve_flush(struct cpu *cpu);
+
+/*
+ * Copy between memory and a register. Aligned accesses must not come apart, as
+ * another core may be looking.
+ */
+static inline void copy_from_ram(void *out, const uint8_t *p, unsigned size)
+{
+    uint64_t v;
+
+    if ((uintptr_t)p & (size - 1)) {
+        memcpy(out, p, size);
+        return;
+    }
+    switch (size) {
+    case 1: *(uint8_t *)out = __atomic_load_n(p, __ATOMIC_RELAXED); break;
+    case 2: v = __atomic_load_n((const uint16_t *)(const void *)p, __ATOMIC_RELAXED); memcpy(out, &v, 2); break;
+    case 4: v = __atomic_load_n((const uint32_t *)(const void *)p, __ATOMIC_RELAXED); memcpy(out, &v, 4); break;
+    case 8: v = __atomic_load_n((const uint64_t *)(const void *)p, __ATOMIC_RELAXED); memcpy(out, &v, 8); break;
+    case 16:
+        __asm__("" : "+r"(out));        /* or GCC warns of callers that never ask for 16 */
+        _mm_storeu_si128(out, _mm_load_si128((const __m128i *)(const void *)p)); break;
+    default: memcpy(out, p, size);
+    }
+}
+
+static inline void copy_to_ram(uint8_t *p, const void *in, unsigned size)
+{
+    uint64_t v = 0;
+
+    if ((uintptr_t)p & (size - 1)) {
+        memcpy(p, in, size);
+        return;
+    }
+    switch (size) {
+    case 1: __atomic_store_n(p, *(const uint8_t *)in, __ATOMIC_RELAXED); break;
+    case 2: memcpy(&v, in, 2); __atomic_store_n((uint16_t *)(void *)p, (uint16_t)v, __ATOMIC_RELAXED); break;
+    case 4: memcpy(&v, in, 4); __atomic_store_n((uint32_t *)(void *)p, (uint32_t)v, __ATOMIC_RELAXED); break;
+    case 8: memcpy(&v, in, 8); __atomic_store_n((uint64_t *)(void *)p, v, __ATOMIC_RELAXED); break;
+    case 16:
+        __asm__("" : "+r"(in));
+        _mm_store_si128((__m128i *)(void *)p, _mm_loadu_si128(in)); break;
+    default: memcpy(p, in, size);
+    }
+}
 
 bool mem_load_slow(struct cpu *cpu, uint64_t va, unsigned size, void *out, enum mmu_idx idx);
 bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
@@ -32,7 +80,7 @@ static inline bool mem_load(struct cpu *cpu, uint64_t va, unsigned size, void *o
     unsigned off = va & PAGE_MASK_4K;
 
     if (e->tag_r == (va & ~PAGE_MASK_4K) && e->host && !(va & (size - 1))) {
-        memcpy(out, e->host + off, size);
+        copy_from_ram(out, e->host + off, size);
         return true;
     }
     return mem_load_slow(cpu, va, size, out, idx);
@@ -45,7 +93,7 @@ static inline bool mem_store(struct cpu *cpu, uint64_t va, unsigned size, const 
     unsigned off = va & PAGE_MASK_4K;
 
     if (e->tag_w == (va & ~PAGE_MASK_4K) && e->host && !(va & (size - 1))) {
-        memcpy(e->host + off, in, size);
+        copy_to_ram(e->host + off, in, size);
         return true;
     }
     return mem_store_slow(cpu, va, size, in, idx);

@@ -414,7 +414,7 @@ void fast_decode(struct fast_op *op, uint32_t insn)
 struct fast_op *fast_page(const uint8_t *host)
 {
     /* Pages may share a table, as every entry says which instruction it is for. */
-    static struct fast_op *pages[1024];
+    static _Thread_local struct fast_op *pages[1024];
     uintptr_t n = (uintptr_t)host >> 12;
     struct fast_op **page = &pages[(n ^ n >> 10) % 1024];
 

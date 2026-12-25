@@ -45,6 +45,8 @@ add_library(g6core STATIC
   src/cpu/crypto.c)
 target_include_directories(g6core PUBLIC src)
 target_compile_options(g6core PUBLIC -Wall -Wextra -Werror)
+find_package(Threads REQUIRED)
+target_link_libraries(g6core PUBLIC Threads::Threads)
 
 add_executable(g6emu src/main.c)
 target_link_libraries(g6emu PRIVATE g6core)

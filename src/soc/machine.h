@@ -32,7 +32,45 @@ struct machine {
     unsigned max_vl;            /* bytes in the longest SVE vector outside streaming mode */
     bool stop;
     int exit_code;
+
+    /*
+     * With one host thread for each core, the lock is for the interrupt controller,
+     * the devices, firmware calls and whatever is said to need it below.
+     */
+    bool threaded;
+    pthread_mutex_t lock;
+    unsigned sleeping;          /* cores whose threads wait; with the lock */
+    uint64_t next_wake;         /* when a timer of one of those fires, at the earliest */
+    uint64_t next_tick;
+    uint64_t limit;
+    bool input;                 /* there may be more from the host's terminal */
+    enum step_result result;
 };
+
+static inline uint64_t machine_time(const struct machine *m)
+{
+    return __atomic_load_n(&m->time, __ATOMIC_RELAXED);
+}
+
+/* The lock may be taken more than once. */
+static inline void machine_lock(struct machine *m)
+{
+    if (m->threaded)
+        pthread_mutex_lock(&m->lock);
+}
+
+static inline void machine_unlock(struct machine *m)
+{
+    if (m->threaded)
+        pthread_mutex_unlock(&m->lock);
+}
+
+/* Make a core's thread look whether it has to go on. Needs the lock. */
+static inline void machine_wake(struct cpu *cpu)
+{
+    if (cpu->asleep)
+        pthread_cond_signal(&cpu->wake);
+}
 
 /*
  * start_el also decides which exception levels exist: 1, 2 or 3. disk is a file
@@ -41,7 +79,10 @@ struct machine {
 bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
                   uint64_t ram_size, unsigned start_el, const char *disk);
 void machine_free(struct machine *m);
-/* Run until exit, a fatal error or the per-core instruction limit (0: none). */
+/*
+ * Run until exit, a fatal error or the per-core instruction limit (0: none). The cores
+ * take turns, in the same way each time, or have a thread each if m->threaded.
+ */
 enum step_result machine_run(struct machine *m, uint64_t limit);
 
 /* Recompute one core's timer interrupt lines. */

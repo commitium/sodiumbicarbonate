@@ -1,4 +1,5 @@
 /* System instructions and registers. */
+#include <sched.h>
 #include <stdio.h>
 
 #include "cpu/internal.h"
@@ -59,7 +60,7 @@ static uint64_t id_register(const struct cpu *cpu, unsigned key)
 
 static uint64_t virtual_time(const struct cpu *cpu)
 {
-    return cpu->m->time - (cpu->m->start_el >= 2 ? cpu->cntvoff : 0);
+    return machine_time(cpu->m) - (cpu->m->start_el >= 2 ? cpu->cntvoff : 0);
 }
 
 struct timer {
@@ -92,10 +93,10 @@ static bool find_timer(struct cpu *cpu, unsigned key, struct timer *t)
     if ((key & 7) > 2)
         return false;
     switch (key & ~7u) {
-    case SR(3, 3, 14, 2, 0): *t = (struct timer){ &cpu->cntp_ctl, &cpu->cntp_cval, cpu->m->time }; break;
+    case SR(3, 3, 14, 2, 0): *t = (struct timer){ &cpu->cntp_ctl, &cpu->cntp_cval, machine_time(cpu->m) }; break;
     case SR(3, 3, 14, 3, 0): *t = (struct timer){ &cpu->cntv_ctl, &cpu->cntv_cval, virtual_time(cpu) }; break;
-    case SR(3, 4, 14, 2, 0): *t = (struct timer){ &cpu->cnthp_ctl, &cpu->cnthp_cval, cpu->m->time }; break;
-    case SR(3, 7, 14, 2, 0): *t = (struct timer){ &cpu->cntps_ctl, &cpu->cntps_cval, cpu->m->time }; break;
+    case SR(3, 4, 14, 2, 0): *t = (struct timer){ &cpu->cnthp_ctl, &cpu->cnthp_cval, machine_time(cpu->m) }; break;
+    case SR(3, 7, 14, 2, 0): *t = (struct timer){ &cpu->cntps_ctl, &cpu->cntps_cval, machine_time(cpu->m) }; break;
     default: return false;
     }
     return true;
@@ -292,7 +293,7 @@ static bool read_register(struct cpu *cpu, unsigned key, uint64_t *v)
         *v |= (uint64_t)(virtual_serror(cpu) && (cpu->lines & LINE_VSE)) << 8;
         break;
     case SR(3, 3, 14, 0, 0): *v = CNTFRQ; break;
-    case SR(3, 3, 14, 0, 1): *v = cpu->m->time; break;
+    case SR(3, 3, 14, 0, 1): *v = machine_time(cpu->m); break;
     case SR(3, 3, 14, 0, 2): *v = virtual_time(cpu); break;
     case SR(2, 0, 1, 1, 4): *v = cpu->oslsr; break;
     case SR(2, 0, 1, 0, 0): *v = 0; break;                          /* MDRAR */
@@ -610,6 +611,40 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
     return STEP_OK;
 }
 
+/* With threads, only a core's own one touches its TLB. */
+static void ask_for_flush(struct cpu *cpu, struct cpu *other, bool by_va, uint64_t va)
+{
+    pthread_spin_lock(&other->flush_lock);
+    if (by_va && other->nflush < FLUSH_MAX)
+        other->flush[other->nflush++] = va;
+    else
+        other->nflush = FLUSH_MAX + 1;
+    cpu_set_line(other, LINE_FLUSH, true);
+    pthread_spin_unlock(&other->flush_lock);
+    cpu->flush_asked |= 1u << other->index;
+}
+
+/*
+ * DSB: wait until the others have done that. One that sleeps will before it goes on.
+ * They may be waiting for this core at the same time.
+ */
+static void wait_for_flush(struct cpu *cpu)
+{
+    for (unsigned spins = 0; cpu->flush_asked; spins++) {
+        struct cpu *other = &cpu->m->cpus[__builtin_ctz(cpu->flush_asked)];
+
+        if (!(__atomic_load_n(&other->lines, __ATOMIC_SEQ_CST) & LINE_FLUSH) ||
+            __atomic_load_n(&other->asleep, __ATOMIC_SEQ_CST))
+            cpu->flush_asked &= cpu->flush_asked - 1;
+        if (__atomic_load_n(&cpu->lines, __ATOMIC_RELAXED) & LINE_FLUSH)
+            mmu_serve_flush(cpu);
+        if (spins % 1000 == 999)
+            sched_yield();
+        else
+            __builtin_ia32_pause();
+    }
+}
+
 static void tlb_invalidate(struct cpu *cpu, unsigned key, uint64_t arg)
 {
     unsigned crm = key >> 3 & 15, op2 = key & 7;
@@ -623,7 +658,9 @@ static void tlb_invalidate(struct cpu *cpu, unsigned key, uint64_t arg)
 
         if (c != cpu && !broadcast)
             continue;
-        if (by_va)
+        if (c != cpu && cpu->m->threaded)
+            ask_for_flush(cpu, c, by_va, va);
+        else if (by_va)
             mmu_flush_va(c, va);
         else
             mmu_flush(c);
@@ -867,7 +904,14 @@ enum step_result exec_system(struct cpu *cpu, uint32_t insn)
     } else if ((insn & 0xfffff01f) == 0xd503301f) {
         switch (bits(insn, 7, 5)) {
         case 2: cpu->excl_valid = false; break;         /* CLREX */
-        case 4: case 5: case 6: break;                  /* DSB, DMB, ISB */
+        case 6: break;                                  /* ISB */
+        case 4: case 5:                                 /* DSB, DMB */
+            /* The host only lets loads overtake earlier stores. */
+            if (cpu->m->threaded && (bits(insn, 9, 8) == 3 || !bits(insn, 9, 8)))
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (!bit(insn, 5))
+                wait_for_flush(cpu);
+            break;
         case 7:                                         /* SB */
             if (bits(insn, 11, 8))
                 return STEP_UNDEF;
@@ -875,6 +919,8 @@ enum step_result exec_system(struct cpu *cpu, uint32_t insn)
         case 1:                                         /* DSB nXS */
             if (bits(insn, 9, 8) != 2)
                 return STEP_UNDEF;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            wait_for_flush(cpu);
             break;
         default: return STEP_UNDEF;
         }

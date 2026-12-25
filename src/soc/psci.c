@@ -1,4 +1,5 @@
 /* Firmware calls (PSCI, SMCCC and random numbers), answered by the emulator itself. */
+#include <sched.h>
 #include <stdio.h>
 #include <sys/random.h>
 
@@ -43,8 +44,14 @@ static int64_t cpu_on(struct machine *m, uint64_t affinity, uint64_t entry, uint
         return PSCI_INVALID_PARAMETERS;
     if (target->online)
         return PSCI_ALREADY_ON;
+    while (m->threaded && !target->asleep) {        /* it has only just been turned off */
+        machine_unlock(m);
+        sched_yield();
+        machine_lock(m);
+    }
     psci_start(target, entry, context);
     target->online = true;
+    machine_wake(target);
     return PSCI_SUCCESS;
 }
 
@@ -92,7 +99,7 @@ static int64_t random_bits(struct cpu *cpu, bool wide)
     return 0;
 }
 
-enum step_result psci_call(struct cpu *cpu)
+static enum step_result firmware_call(struct cpu *cpu)
 {
     struct machine *m = cpu->m;
     uint32_t function = (uint32_t)cpu->x[0];
@@ -171,4 +178,14 @@ enum step_result psci_call(struct cpu *cpu)
     }
     cpu->x[0] = (uint64_t)result;
     return STEP_OK;
+}
+
+enum step_result psci_call(struct cpu *cpu)
+{
+    enum step_result res;
+
+    machine_lock(cpu->m);
+    res = firmware_call(cpu);
+    machine_unlock(cpu->m);
+    return res;
 }

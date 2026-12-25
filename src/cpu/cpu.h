@@ -2,6 +2,7 @@
 #ifndef G6_CPU_H
 #define G6_CPU_H
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -59,7 +60,8 @@ struct trap {
 #define TLB_CHECKED 2ull    /* tag checks may be needed: keeps the entry off the fast path */
 
 struct tlb_entry {
-    uint64_t tag_r, tag_w, tag_x;
+    uint64_t tag_r, tag_w, tag_x;   /* the page as last addressed, with an ignored top byte */
+    uint64_t page;                  /* and without */
     uint8_t *host;          /* NULL when the page is not RAM */
     uint64_t pa;
     bool normal;            /* unaligned accesses allowed */
@@ -73,17 +75,26 @@ struct pauth_key {
     uint64_t lo, hi;
 };
 
+/* Codes computed lately: most are for a function's return address, twice. */
+#define PAUTH_CACHE 256
+struct pauth_result {
+    uint64_t data, modifier, code;
+    struct pauth_key key;
+};
+
 /* The first four are driven by the interrupt controller, the rest is HCR_EL2.{VF,VI,VSE}. */
 enum cpu_line {
     LINE_IRQ = 1, LINE_FIQ = 2, LINE_VIRQ = 4, LINE_VFIQ = 8,
     LINE_VF = 16, LINE_VI = 32, LINE_VSE = 64,
     LINE_STEP = 128,        /* not an interrupt: software step may be on */
+    LINE_FLUSH = 256,       /* nor this: another core's TLB maintenance is waiting */
 };
 
 /* Translation contexts with separate TLBs. */
 enum mmu_idx { IDX_EL0, IDX_EL1, IDX_EL1_PAN, IDX_EL2, IDX_EL3, NUM_IDX };
 
 #define PMU_COUNTERS 6
+#define FLUSH_MAX 16
 
 /* Performance monitors. Bit 31 of the masks is the cycle counter, count[PMU_COUNTERS]. */
 struct pmu {
@@ -112,7 +123,6 @@ struct cpu {
     struct fast_op *fetch_ops;  /* the decoded instructions of the page */
     bool fetch_guarded;
 
-    unsigned lines;             /* pending interrupts: enum cpu_line */
     bool waiting;               /* in WFI */
     bool powered_down;          /* by a PSCI suspend; resumes as follows */
     uint64_t resume_entry, resume_context;
@@ -158,6 +168,7 @@ struct cpu {
     bool tag_unchecked;     /* accesses of the current instruction are not tag checked */
 
     struct pauth_key pauth_keys[5];     /* by enum pauth_kind */
+    struct pauth_result pauth_cache[PAUTH_CACHE];
 
     /* Exclusive monitor. Success requires memory to still hold the value. */
     bool excl_valid;
@@ -170,9 +181,20 @@ struct cpu {
     struct mem_fault fault;
     struct trap trap;
 
+    unsigned flush_asked;       /* cores whose TLB maintenance a DSB must wait for */
+
     struct bus *bus;
     struct machine *m;
     unsigned index;
+
+    /* From here on, other cores' threads take part, and a reset changes nothing. */
+    unsigned lines;             /* pending interrupts: enum cpu_line */
+    bool asleep;                /* its thread is not running guest code */
+    pthread_cond_t wake;
+    uint64_t clock;             /* guest time that this core has got to */
+    pthread_spinlock_t flush_lock;
+    unsigned nflush;            /* addresses to drop from the TLB, or more than fit: everything */
+    uint64_t flush[FLUSH_MAX];
 };
 
 void cpu_reset(struct cpu *cpu, struct machine *m, unsigned index, uint64_t pc, unsigned el);
@@ -184,7 +206,10 @@ enum step_result cpu_decode_exec(struct cpu *cpu, uint32_t insn);
 uint32_t cpu_pack_pstate(const struct cpu *cpu);
 static inline void cpu_set_line(struct cpu *cpu, enum cpu_line line, bool on)
 {
-    cpu->lines = on ? cpu->lines | line : cpu->lines & ~(unsigned)line;
+    if (on)
+        __atomic_fetch_or(&cpu->lines, line, __ATOMIC_SEQ_CST);
+    else
+        __atomic_fetch_and(&cpu->lines, ~(unsigned)line, __ATOMIC_SEQ_CST);
 }
 bool cpu_irq_pending(const struct cpu *cpu);    /* wakes WFI even when masked */
 

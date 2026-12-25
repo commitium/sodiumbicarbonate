@@ -1,10 +1,11 @@
 #!/bin/sh
 # Boot Linux to a shell on all cores, run commands there and check the results.
-# Usage: linux.sh G6EMU DIR PROGRAMS [PIXEL_DIR]
+# Usage: [OPTIONS=-j] linux.sh G6EMU DIR PROGRAMS [PIXEL_DIR]
 # DIR is as written by tools/build-linux.sh. PROGRAMS is where the built Linux
 # programs of tests/guest are. PIXEL_DIR is as written by tools/get-pixel-kernel.sh;
 # its kernel is used if given, at EL2 so that guest/kvm.c can run a virtual machine.
 # Needs mkfs.ext4, e2fsck and debugfs for the disk.
+OPTIONS=${OPTIONS:-}
 emu=$1 dir=$2 programs=$3 pixel=${4:-}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
@@ -71,7 +72,7 @@ if [ "$pixel" ]; then
 else
     set -- -k "$dir/Image" -c console=ttyAMA0
 fi
-"$emu" "$@" -i "$tmp/initramfs" -b "$tmp/disk" -n 200000000000 \
+"$emu" $OPTIONS "$@" -i "$tmp/initramfs" -b "$tmp/disk" -n 200000000000 \
     < "$tmp/input" 2>&1 | tr -d '\r' > "$tmp/log"
 sed -n '/^BEGIN$/,/^END$/p' "$tmp/log" | sed '1d;$d' > "$tmp/actual"
 

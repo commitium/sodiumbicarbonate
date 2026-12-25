@@ -24,6 +24,24 @@ static bool routed_here(const struct gic *gic, const struct gic_irq *i, unsigned
     return (i->route & 0xff00ffffffull) == (gic->m->cpus[cpu].mpidr & 0xff00ffffffull);
 }
 
+/* Keep track of the shared interrupts that best() has to look at. */
+static void note(struct gic *gic, unsigned id)
+{
+    const struct gic_irq *i = &gic->spi[id];
+    uint64_t bit = 1ull << id % 64;
+
+    if (i->enabled && !i->active && pending(i))
+        gic->candidates[id / 64] |= bit;
+    else
+        gic->candidates[id / 64] &= ~bit;
+}
+
+static void note_all(struct gic *gic)
+{
+    for (unsigned id = 32; id < gic->nirqs; id++)
+        note(gic, id);
+}
+
 /* The highest-priority pending interrupt of the enabled groups. */
 static unsigned best(struct gic *gic, unsigned cpu, bool *group1, unsigned *priority)
 {
@@ -32,8 +50,18 @@ static unsigned best(struct gic *gic, unsigned cpu, bool *group1, unsigned *prio
     *priority = 0x100;
     *group1 = false;
     for (unsigned n = 0; n < gic->nirqs; n++) {
-        const struct gic_irq *i = irq_at(gic, cpu, n);
+        const struct gic_irq *i;
 
+        if (n >= 32) {                  /* on to the next candidate */
+            uint64_t word = gic->candidates[n / 64] >> n % 64;
+
+            if (!word) {
+                n |= 63;
+                continue;
+            }
+            n += (unsigned)__builtin_ctzll(word);
+        }
+        i = irq_at(gic, cpu, n);
         if (!i->enabled || i->active || !pending(i) || i->priority >= *priority ||
             !(gic->ctlr & (i->group1 ? CTLR_GRP1 : CTLR_GRP0)) ||
             (n >= 32 && !routed_here(gic, i, cpu)))
@@ -88,6 +116,8 @@ static void update_cpu(struct gic *gic, unsigned cpu)
 
     cpu_set_line(&gic->m->cpus[cpu], LINE_FIQ, signal && !group1);
     cpu_set_line(&gic->m->cpus[cpu], LINE_IRQ, signal && group1);
+    if (signal || (gic->m->cpus[cpu].powered_down && priority < 0x100))
+        machine_wake(&gic->m->cpus[cpu]);
 }
 
 static void update(struct gic *gic)
@@ -100,15 +130,19 @@ void gic_set_level(struct gic *gic, unsigned cpu, unsigned id, bool level)
 {
     struct gic_irq *i = irq_at(gic, cpu, id);
 
-    if (i->level == level)
+    if (i->level == level)              /* private ones only change on their core's account */
         return;
+    machine_lock(gic->m);
     i->level = level;
     if (level && i->edge)
         i->latched = true;
-    if (id < 32)
+    if (id < 32) {
         update_cpu(gic, cpu);
-    else
+    } else {
+        note(gic, id);
         update(gic);
+    }
+    machine_unlock(gic->m);
 }
 
 /* One-bit-per-interrupt registers, selected by offset / 0x80. */
@@ -293,6 +327,7 @@ static bool dist_write(void *opaque, uint64_t off, unsigned size, uint64_t v)
 {
     bool ok = dist_access(opaque, off, size, true, &v);
 
+    note_all(opaque);
     update(opaque);
     return ok;
 }
@@ -375,6 +410,8 @@ static uint64_t acknowledge(struct gic *gic, unsigned cpu, bool group1)
     i = irq_at(gic, cpu, id);
     i->active = true;
     i->latched = false;
+    if (id >= 32)
+        note(gic, id);
     *(group1 ? &c->apr1 : &c->apr0) |= 1u << (group_priority(c, priority, group1) >> 3);
     update(gic);
     return id;
@@ -384,6 +421,8 @@ static void deactivate(struct gic *gic, unsigned cpu, unsigned id)
 {
     if (id < gic->nirqs)
         irq_at(gic, cpu, id)->active = false;
+    if (id >= 32 && id < gic->nirqs)
+        note(gic, id);
 }
 
 void gic_deactivate(struct gic *gic, unsigned cpu, unsigned id)
@@ -449,7 +488,7 @@ static bool is_virtual(const struct cpu *cpu, unsigned key)
     return false;
 }
 
-bool gic_cpu_read(struct cpu *cpu, unsigned key, uint64_t *v)
+static bool cpu_read(struct cpu *cpu, unsigned key, uint64_t *v)
 {
     struct gic *gic = &cpu->m->gic;
     unsigned self = cpu->index, priority;
@@ -488,7 +527,7 @@ bool gic_cpu_read(struct cpu *cpu, unsigned key, uint64_t *v)
     return true;
 }
 
-bool gic_cpu_write(struct cpu *cpu, unsigned key, uint64_t v)
+static bool cpu_write(struct cpu *cpu, unsigned key, uint64_t v)
 {
     struct gic *gic = &cpu->m->gic;
     unsigned self = cpu->index;
@@ -532,4 +571,24 @@ bool gic_cpu_write(struct cpu *cpu, unsigned key, uint64_t v)
     }
     update_cpu(gic, self);
     return true;
+}
+
+bool gic_cpu_read(struct cpu *cpu, unsigned key, uint64_t *v)
+{
+    bool ok;
+
+    machine_lock(cpu->m);
+    ok = cpu_read(cpu, key, v);
+    machine_unlock(cpu->m);
+    return ok;
+}
+
+bool gic_cpu_write(struct cpu *cpu, unsigned key, uint64_t v)
+{
+    bool ok;
+
+    machine_lock(cpu->m);
+    ok = cpu_write(cpu, key, v);
+    machine_unlock(cpu->m);
+    return ok;
 }

@@ -1,5 +1,6 @@
 #include "cpu/cpu.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -55,7 +56,8 @@ void cpu_reset(struct cpu *cpu, struct machine *m, unsigned index, uint64_t pc, 
     /* Part numbers and revisions from the TRMs: C1-Ultra r1p1, C1-Pro r1p2. */
     uint64_t midr = g6_cores[index].type == CORE_C1_ULTRA ? 0x411fd8c1 : 0x411fd8b2;
 
-    memset(cpu, 0, sizeof(*cpu));
+    memset(cpu, 0, offsetof(struct cpu, lines));
+    __atomic_fetch_and(&cpu->lines, LINE_FLUSH, __ATOMIC_SEQ_CST);
     cpu->m = m;
     cpu->bus = &m->bus;
     cpu->index = index;
@@ -320,7 +322,7 @@ static bool take_interrupt(struct cpu *cpu)
         enter_exception(cpu, 1, VEC_FIQ, cpu->pc);
     } else if ((virtual & LINE_VSE) && !(cpu->daif & 4)) {
         cpu->hcr &= ~HCR_VSE;
-        cpu->lines &= ~(unsigned)LINE_VSE;
+        cpu_set_line(cpu, LINE_VSE, false);
         cpu->esr[1] = (uint64_t)EC_SERROR << 26 | 1u << 25 | (cpu->vsesr & 0x1ffffff);
         enter_exception(cpu, 1, VEC_SERROR, cpu->pc);
     } else {
@@ -529,10 +531,15 @@ enum step_result cpu_run(struct cpu *cpu, unsigned n, unsigned *executed)
 
     cpu->yield = false;
     for (i = 0; i < n && res == STEP_OK && !cpu->yield && !cpu->waiting; i++) {
-        if (__builtin_expect(cpu->lines, 0))
+        unsigned lines = __atomic_load_n(&cpu->lines, __ATOMIC_RELAXED);
+
+        if (__builtin_expect(lines, 0)) {
+            if (lines & LINE_FLUSH)
+                mmu_serve_flush(cpu);
             take_interrupt(cpu);
+        }
         cpu->ticks++;                   /* first, as the exception level may change */
-        res = __builtin_expect(cpu->lines & LINE_STEP, 0) ? debugged_step(cpu) : step(cpu);
+        res = __builtin_expect(lines & LINE_STEP, 0) ? debugged_step(cpu) : step(cpu);
     }
     *executed = i;
     return res;

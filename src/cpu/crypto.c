@@ -18,7 +18,7 @@ static uint8_t gf_mul(uint8_t a, uint8_t b)
     return r;
 }
 
-static void init_sbox(void)
+__attribute__((constructor)) static void init_sbox(void)
 {
     for (int i = 0; i < 256; i++) {
         uint8_t inv = 0, s;
@@ -56,8 +56,6 @@ static enum step_result aes(struct cpu *cpu, uint32_t insn)
     const union vreg n = cpu->vr[bits(insn, 9, 5)];
     union vreg r, x;
 
-    if (!sbox[0])
-        init_sbox();
     if (bits(insn, 23, 22) || op < 4 || op > 7)
         return STEP_UNDEF;
     if (op < 6) {                           /* AESE, AESD */

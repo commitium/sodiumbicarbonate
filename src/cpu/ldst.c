@@ -1,6 +1,7 @@
 /* Loads, stores and atomics, for general and SIMD registers. */
 #include "cpu/internal.h"
 #include "mem/mmu.h"
+#include "soc/machine.h"
 
 bool check_sp(struct cpu *cpu, unsigned rn)
 {
@@ -43,6 +44,81 @@ static bool check_atomic_tags(struct cpu *cpu, uint64_t addr, unsigned size)
            (mmu_lookup(cpu, addr, ACC_READ, cpu->idx) &&
             mmu_lookup(cpu, addr, ACC_WRITE, cpu->idx) &&
             mem_check_tags(cpu, addr, size, false, cpu->idx));
+}
+
+/*
+ * Find a place that an atomic instruction changes. It is NULL for devices, which only
+ * see a read and a write.
+ */
+static bool writable(struct cpu *cpu, uint64_t addr, uint8_t **host)
+{
+    struct tlb_entry *e = mmu_lookup(cpu, addr, ACC_WRITE, cpu->idx);
+
+    if (!e)
+        return false;
+    *host = e->host ? e->host + (addr & PAGE_MASK_4K) : NULL;
+    return true;
+}
+
+/* Replace memory that still holds *old, or else put what it does hold there. */
+static bool swap_if(uint8_t *host, unsigned bytes, uint64_t *old, uint64_t new)
+{
+    void *p = host;
+    uint8_t v1 = (uint8_t)*old;
+    uint16_t v2 = (uint16_t)*old;
+    uint32_t v4 = (uint32_t)*old;
+    bool done;
+
+#define SWAP(type, v) \
+    done = __atomic_compare_exchange_n((type *)p, &v, (type)new, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+    *old = v; \
+    return done;
+    switch (bytes) {
+    case 1: SWAP(uint8_t, v1)
+    case 2: SWAP(uint16_t, v2)
+    case 4: SWAP(uint32_t, v4)
+    default: SWAP(uint64_t, *old)
+    }
+#undef SWAP
+}
+
+/* The same for two registers. */
+static bool swap_pair_if(uint8_t *host, unsigned bytes, uint64_t old[2], const uint64_t new[2])
+{
+    bool done;
+
+    if (bytes == 4) {
+        uint64_t both = (uint32_t)old[0] | old[1] << 32;
+
+        done = swap_if(host, 8, &both, (uint32_t)new[0] | new[1] << 32);
+        old[0] = (uint32_t)both;
+        old[1] = both >> 32;
+        return done;
+    }
+    __asm__ volatile("lock cmpxchg16b %1" : "=@ccz"(done), "+m"(*(unsigned __int128 *)(void *)host),
+                     "+a"(old[0]), "+d"(old[1]) : "b"(new[0]), "c"(new[1]) : "memory");
+    return done;
+}
+
+/* The two registers of a pair, at once if they are aligned as a whole. */
+static bool load_pair(struct cpu *cpu, uint64_t addr, unsigned bytes, uint64_t v[2])
+{
+    uint64_t both[2] = { 0 };
+
+    if (addr & (2 * bytes - 1))
+        return load(cpu, addr, bytes, &v[0]) && load(cpu, addr + bytes, bytes, &v[1]);
+    if (!mem_load(cpu, addr, 2 * bytes, both, cpu->idx))
+        return false;
+    v[0] = bytes == 4 ? (uint32_t)both[0] : both[0];
+    v[1] = bytes == 4 ? both[0] >> 32 : both[1];
+    return true;
+}
+
+/* Store-release: a later load-acquire must not come first, which this host allows. */
+static void after_release(const struct cpu *cpu)
+{
+    if (cpu->m->threaded)
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
 static enum step_result ok(struct cpu *cpu)
@@ -161,6 +237,7 @@ static enum step_result atomic_op(struct cpu *cpu, uint32_t insn)
     unsigned rs = bits(insn, 20, 16), rn = bits(insn, 9, 5), rt = bits(insn, 4, 0);
     unsigned op = bits(insn, 15, 12);
     uint64_t addr, old, val, r;
+    uint8_t *host;
 
     if (bit(insn, 26))
         return STEP_UNDEF;
@@ -177,6 +254,13 @@ static enum step_result atomic_op(struct cpu *cpu, uint32_t insn)
         (op != 0xc && !check_atomic_tags(cpu, addr, bytes)) || !load(cpu, addr, bytes, &old))
         return STEP_FAULT;
     val = reg_zr(cpu, rs) & ones(width);
+    if (op == 0xc) {
+        set_zr(cpu, rt, true, old);
+        return ok(cpu);
+    }
+    if (!writable(cpu, addr, &host))
+        return STEP_FAULT;
+again:
     switch (op) {
     case 0x0: r = old + val; break;
     case 0x1: r = old & ~val; break;
@@ -186,13 +270,14 @@ static enum step_result atomic_op(struct cpu *cpu, uint32_t insn)
     case 0x5: r = sext(old, width) < sext(val, width) ? old : val; break;
     case 0x6: r = old > val ? old : val; break;
     case 0x7: r = old < val ? old : val; break;
-    case 0x8: r = val; break;                   /* SWP */
-    default:
-        set_zr(cpu, rt, true, old);
-        return ok(cpu);
+    default: r = val;                           /* SWP */
     }
-    if (!store(cpu, addr, bytes, r))
+    if (host) {
+        if (!swap_if(host, bytes, &old, r))
+            goto again;
+    } else if (!store(cpu, addr, bytes, r)) {
         return STEP_FAULT;
+    }
     set_zr(cpu, rt, true, old);
     return ok(cpu);
 }
@@ -317,6 +402,8 @@ static enum step_result rcpc_unscaled(struct cpu *cpu, uint32_t insn)
     if (!atomic_aligned(cpu, addr, 1u << size, opc == 0) ||
         transfer(cpu, addr, size, opc, bits(insn, 4, 0), cpu->idx) != STEP_OK)
         return STEP_FAULT;
+    if (opc == 0)
+        after_release(cpu);
     return ok(cpu);
 }
 
@@ -325,8 +412,8 @@ static enum step_result compare_swap(struct cpu *cpu, uint32_t insn, bool is_pai
     unsigned size = is_pair ? 2 + bit(insn, 30) : bits(insn, 31, 30);
     unsigned bytes = 1u << size, count = is_pair ? 2 : 1;
     unsigned rs = bits(insn, 20, 16), rn = bits(insn, 9, 5), rt = bits(insn, 4, 0);
-    uint64_t addr, old[2] = { 0 };
-    bool equal = true;
+    uint64_t addr, old[2] = { 0 }, wanted[2] = { 0 }, new[2] = { 0 };
+    uint8_t *host;
 
     if (bits(insn, 14, 10) != 31 || (is_pair && ((rs | rt) & 1)))
         return STEP_UNDEF;
@@ -338,14 +425,23 @@ static enum step_result compare_swap(struct cpu *cpu, uint32_t insn, bool is_pai
         !check_atomic_tags(cpu, addr, bytes * count))
         return STEP_FAULT;
     for (unsigned i = 0; i < count; i++) {
-        if (!load(cpu, addr + i * bytes, bytes, &old[i]))
-            return STEP_FAULT;
-        equal &= old[i] == (reg_zr(cpu, rs + i) & ones(8 * bytes));
+        wanted[i] = reg_zr(cpu, rs + i) & ones(8 * bytes);
+        new[i] = reg_zr(cpu, rt + i) & ones(8 * bytes);
     }
-    if (equal)
-        for (unsigned i = 0; i < count; i++)
-            if (!store(cpu, addr + i * bytes, bytes, reg_zr(cpu, rt + i)))
-                return STEP_FAULT;
+    if (is_pair ? !load_pair(cpu, addr, bytes, old) : !load(cpu, addr, bytes, &old[0]))
+        return STEP_FAULT;
+    while (old[0] == wanted[0] && old[1] == wanted[1]) {
+        if (!writable(cpu, addr, &host))
+            return STEP_FAULT;
+        if (!host) {
+            for (unsigned i = 0; i < count; i++)
+                if (!store(cpu, addr + i * bytes, bytes, new[i]))
+                    return STEP_FAULT;
+            break;
+        }
+        if (is_pair ? swap_pair_if(host, bytes, old, new) : swap_if(host, bytes, &old[0], new[0]))
+            break;
+    }
     for (unsigned i = 0; i < count; i++)
         set_zr(cpu, rs + i, true, old[i]);
     return ok(cpu);
@@ -378,12 +474,13 @@ static enum step_result exclusive(struct cpu *cpu, uint32_t insn)
     if (o2) {                                   /* LDAR, LDLAR, STLR, STLLR */
         if (transfer(cpu, addr, size, is_load, rt, cpu->idx) != STEP_OK)
             return STEP_FAULT;
+        if (!is_load)
+            after_release(cpu);
         return ok(cpu);
     }
     if (is_load) {
-        for (unsigned i = 0; i < count; i++)
-            if (!load(cpu, addr + i * bytes, bytes, &v[i]))
-                return STEP_FAULT;
+        if (o1 ? !load_pair(cpu, addr, bytes, v) : !load(cpu, addr, bytes, &v[0]))
+            return STEP_FAULT;
         cpu->excl_valid = true;
         cpu->excl_addr = addr;
         cpu->excl_size = bytes * count;
@@ -398,16 +495,18 @@ static enum step_result exclusive(struct cpu *cpu, uint32_t insn)
     bool pass = cpu->excl_valid && cpu->excl_addr == addr && cpu->excl_size == bytes * count;
     if (pass && !mem_check_tags(cpu, addr, bytes * count, true, cpu->idx))
         return STEP_FAULT;
-    for (unsigned i = 0; pass && i < count; i++) {
-        uint64_t now;
-
-        if (!load(cpu, addr + i * bytes, bytes, &now))
-            return STEP_FAULT;
-        pass = now == cpu->excl_val[i];
-    }
+    if (pass && (o1 ? !load_pair(cpu, addr, bytes, v) : !load(cpu, addr, bytes, &v[0])))
+        return STEP_FAULT;
+    pass = pass && v[0] == cpu->excl_val[0] && v[1] == cpu->excl_val[1];
     if (pass) {
-        if (!store(cpu, addr, bytes, reg_zr(cpu, rt)) ||
-            (o1 && !store(cpu, addr + bytes, bytes, reg_zr(cpu, rt2))))
+        const uint64_t new[2] = { reg_zr(cpu, rt), o1 ? reg_zr(cpu, rt2) : 0 };
+        uint8_t *host;
+
+        if (!writable(cpu, addr, &host))
+            return STEP_FAULT;
+        if (host)
+            pass = o1 ? swap_pair_if(host, bytes, v, new) : swap_if(host, bytes, &v[0], new[0]);
+        else if (!store(cpu, addr, bytes, new[0]) || (o1 && !store(cpu, addr + bytes, bytes, new[1])))
             return STEP_FAULT;
     }
     cpu->excl_valid = false;

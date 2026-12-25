@@ -65,7 +65,7 @@ uint64_t mte_random_tag(struct cpu *cpu, uint64_t ptr, uint64_t exclude)
     if (!mte_enabled(cpu, cpu->el))
         return with_tag(ptr, 0);
     if (!seed && (cpu->gcr >> 16 & 1))      /* RRND: any source will do, but not a stuck one */
-        seed = (uint32_t)(cpu->m->time * 0x9e3779b1u >> 16 & 0xffff) | 1;
+        seed = (uint32_t)(machine_time(cpu->m) * 0x9e3779b1u >> 16 & 0xffff) | 1;
     offset = random_offset(&seed);
     tag = choose_tag(cpu->rgsr & 15, offset, (exclude | cpu->gcr) & 0xffff);
     cpu->rgsr = (uint64_t)seed << 8 | tag;
