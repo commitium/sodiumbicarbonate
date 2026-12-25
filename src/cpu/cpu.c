@@ -44,6 +44,7 @@ void cpu_set_fpcr(struct cpu *cpu, uint32_t value)
     static const enum fp_round modes[] = { RM_NEAREST, RM_PLUS, RM_MINUS, RM_ZERO };
 
     value &= 0x07c80000;    /* AHP, DN, FZ, RMode, FZ16 */
+    cpu->jit_fp = false;
     cpu->fpcr = value;
     cpu->fp.rm = modes[value >> 22 & 3];
     cpu->fp.fz = value >> 24 & 1;

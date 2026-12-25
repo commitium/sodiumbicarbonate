@@ -70,6 +70,11 @@ struct detour {
     unsigned index;                 /* of the instruction in the block */
     uint32_t op;
     bool only_fail;                 /* the handler was called already, and failed */
+    /* For floating point: a result that is not a normal number may still be a right one. */
+    uint8_t *doubtful, *fine;       /* the jump here, and where to go if it is */
+    enum { ALL_ZEROS, IF_ONE_IS, IF_FIRST_IS, IF_ALL_ARE, NO_ZERO } zeros;     /* which zeros are right */
+    enum fp_type { S_SCALAR, D_SCALAR, S_VECTOR, S_PAIR, D_VECTOR } type;
+    uint8_t rn, ra;
     int8_t before[16], after[16];   /* guest registers in the host's registers */
     uint16_t dirty;
 };
@@ -289,6 +294,7 @@ static void setcc_mem(struct jit *j, int cc, int disp)
     memory_operand(j, 0, RBX, -1, 0, disp);
 }
 
+enum { WHOLE_YMM = 4 };
 /* VEX, for 128-bit vectors and general registers. pp: 1 for 66, 2 for F3, 3 for F2. */
 static void vex(struct jit *j, bool wide, int pp, int map, int op, int reg, int v, int index, int base)
 {
@@ -522,10 +528,14 @@ static void call_handler(struct jit *j, uint32_t op)
     rr(j, false, TEST, RAX, RAX);
 }
 
+static void emit_doubtful(struct jit *j, const struct detour *d);
+
 static void emit_detour(struct jit *j, const struct detour *d, unsigned n)
 {
     uint8_t *ok = NULL;
 
+    if (d->doubtful)
+        emit_doubtful(j, d);
     for (unsigned i = 0; i < d->jumps; i++)
         land(j, d->jump[i]);
     for (int h = 0; h < 16; h++)
@@ -1193,11 +1203,15 @@ static void set_vector(struct jit *j, int x, unsigned r)
 {
     int at = CPU(vr) + (int)(r * sizeof(union vreg));
 
-    vex_rm(j, 2, 1, 0x7f, x, 0, RBX, -1, at);           /* VMOVDQU */
-    if (j->cpu->m->max_vl > 16) {
-        vex_rr(j, false, 1, 1, 0xef, 2, 2, 2);          /* VPXOR */
-        for (int i = 16; i < MAX_VL; i += 16)
-            vex_rm(j, 2, 1, 0x7f, 2, 0, RBX, -1, at + i);
+    if (j->cpu->m->max_vl == 16) {
+        vex_rm(j, 2, 1, 0x7f, x, 0, RBX, -1, at);       /* VMOVDQU */
+        return;
+    }
+    /* All instructions here clear the upper half of the YMM register. */
+    vex_rr(j, false, 1, 1, 0xef, 2, 2, 2);              /* VPXOR */
+    for (int i = 0; i < MAX_VL; i += 32) {
+        vex(j, false, 2 | WHOLE_YMM, 1, 0x7f, i ? 2 : x, 0, 0, RBX);
+        memory_operand(j, i ? 2 : x, RBX, -1, 0, at + i);
     }
 }
 
@@ -1394,9 +1408,707 @@ static void vector_op(struct jit *j, int op, unsigned n, unsigned m)
     vex_rm(j, 1, op & 0x100 ? 2 : 1, op & 0xff, 0, 0, RBX, -1, vector_disp(m));
 }
 
+/* Constants, which are at the start of the translations' memory. */
+enum constant {
+    ONES, SIGN_S, SIGN_D, ABS_S, ABS_D, NARROW_H, NARROW_S, TABLE_LIMIT, SIXTEEN,
+    LOW_SIGN_S, LOW_SIGN_D, NORMAL_S, RANGE_S, NORMAL_D, RANGE_D, FLOAT_ONE_HIGH, NCONSTANTS
+};
+#define EACH(x) { x, x, x, x }
+static const uint32_t constants[NCONSTANTS][4] __attribute__((aligned(16))) = {
+    [ONES] = EACH(0xffffffff),
+    [SIGN_S] = EACH(0x80000000), [SIGN_D] = { 0, 0x80000000, 0, 0x80000000 },
+    [LOW_SIGN_S] = { 0x80000000, 0, 0, 0 }, [LOW_SIGN_D] = { 0, 0x80000000, 0, 0 },
+    [ABS_S] = EACH(0x7fffffff), [ABS_D] = { 0xffffffff, 0x7fffffff, 0xffffffff, 0x7fffffff },
+    /* For VPSHUFB: the lower half of each element. */
+    [NARROW_H] = { 0x06040200, 0x0e0c0a08, 0xffffffff, 0xffffffff },
+    [NARROW_S] = { 0x05040100, 0x0d0c0908, 0xffffffff, 0xffffffff },
+    [TABLE_LIMIT] = EACH(0x70707070), [SIXTEEN] = EACH(0x10101010),
+    /* Magnitudes from NORMAL to NORMAL + RANGE are certainly right: above the smallest normal
+       number, to which a smaller one may have been rounded, and finite. For double precision
+       these are for the exponents. */
+    [NORMAL_S] = EACH(0x00800001), [RANGE_S] = EACH(0x7f7fffff - 0x00800001),
+    [NORMAL_D] = { 2, 0, 2, 0 }, [RANGE_D] = { 0x7fc, 0, 0x7fc, 0 },
+    [FLOAT_ONE_HIGH] = { 0, 0, 0x3f800000, 0x3f800000 },
+};
+
+/* The opcodes here are from map 1 (0F), or with MAP2 or MAP3 from 0F38 and 0F3A. */
+enum { MAP2 = 0x100, MAP3 = 0x200, WIDE = 0x1000 };
+static int map_of(int op) { return op & MAP3 ? 3 : op & MAP2 ? 2 : 1; }
+
+static void vector_rr(struct jit *j, int pp, int op, int to, int a, int b)
+{
+    vex_rr(j, op & WIDE, pp, map_of(op), op & 0xff, to, a, b);
+}
+
+/* With guest register r as the last operand. */
+static void vector_rm(struct jit *j, int pp, int op, int to, int a, unsigned r)
+{
+    vex(j, op & WIDE, pp, map_of(op), op & 0xff, to, a, 0, RBX);
+    memory_operand(j, to, RBX, -1, 0, vector_disp(r));
+}
+
+static void vector_const(struct jit *j, int pp, int op, int to, int a, enum constant c)
+{
+    vex(j, op & WIDE, pp, map_of(op), op & 0xff, to, a, 0, 0);
+    byte(j, (to & 7) << 3 | 4);
+    byte(j, 0x25);
+    word(j, address(j->base) + (uint32_t)c * 16);
+}
+
+static void get_vector(struct jit *j, int x, unsigned r) { vector_rm(j, 2, 0x6f, x, 0, r); }
+static void get_low(struct jit *j, int x, unsigned r) { vector_rm(j, 2, 0x7e, x, 0, r); }          /* VMOVQ */
+static void get_part(struct jit *j, int x, unsigned r, bool q) { q ? get_vector(j, x, r) : get_low(j, x, r); }
+static void zero_vector(struct jit *j, int x) { vector_rr(j, 1, 0xef, x, x, x); }
+static void invert_vector(struct jit *j, int x) { vector_const(j, 1, 0xef, x, x, ONES); }
+
+/* kind: 2 for right, 4 for right with sign, 6 for left, 3 for right by bytes. */
+static void shift_vector(struct jit *j, int op, int kind, int to, int from, unsigned by)
+{
+    vector_rr(j, 1, op, kind, to, from);
+    byte(j, by);
+}
+
+/* ---- Floating point ---- */
+
+/*
+ * The host gives the results that Arm specifies when rounding is to nearest, denormals are
+ * not flushed, and no NaN is involved; cpu->jit_fp is set for the first two. It is also only
+ * set when FPSR.IXC already is, so inexact results leave no trace. Results that are infinite,
+ * NaNs or tiny may raise other flags, and are left to the interpreter.
+ */
+static struct detour *fp_detour(struct jit *j, uint32_t op)
+{
+    struct detour *d = new_detour(j, op);
+
+    cmp_byte(j, CPU(jit_fp), 0);
+    detour_if(j, d, CC_E);
+    return d;
+}
+
+/* EAX = a bit for each lane whose magnitude is that of a normal number, in XMM1 as a mask. */
+static void normal_lanes(struct jit *j, enum fp_type type)
+{
+    bool dbl = type == D_VECTOR;
+
+    if (dbl) {
+        shift_vector(j, 0x73, 6, 1, 0, 1);
+        shift_vector(j, 0x73, 2, 1, 1, 53);             /* the exponent */
+    } else {
+        vector_const(j, 1, 0xdb, 1, 0, ABS_S);
+    }
+    vector_const(j, 1, 0xfa, 1, 1, dbl ? NORMAL_D : NORMAL_S);
+    vector_const(j, 1, MAP2 | 0x3b, 3, 1, dbl ? RANGE_D : RANGE_S);     /* VPMINUD */
+    vector_rr(j, 1, 0x76, 1, 1, 3);
+}
+
+static void all_lanes(struct jit *j, enum fp_type type)
+{
+    vector_rr(j, 0, 0x50, RAX, 0, 1);                   /* VMOVMSKPS */
+    if (type == S_PAIR)
+        alu_imm(j, false, AND, RAX, 3);
+    alu_imm(j, false, CMP, RAX, type == S_PAIR ? 3 : 15);
+}
+
+/* Take the detour unless the result in XMM0 is beyond doubt. */
+static void check_result(struct jit *j, struct detour *d, enum fp_type type, int zeros, unsigned rn, unsigned ra)
+{
+    bool dbl = type == D_SCALAR;
+
+    d->type = type;
+    d->zeros = zeros;
+    d->rn = (uint8_t)rn;
+    d->ra = (uint8_t)ra;
+    if (type == S_SCALAR || dbl) {
+        vex_rr(j, dbl, 1, 1, 0x7e, 0, 0, RAX);          /* VMOVD, VMOVQ */
+        shift_imm(j, dbl, SHR, RAX, dbl ? 52 : 23);
+        alu_imm(j, false, AND, RAX, dbl ? 0x7ff : 0xff);
+        alu_imm(j, false, SUB, RAX, 2);
+        alu_imm(j, false, CMP, RAX, dbl ? 0x7fc : 0xfc);
+        d->doubtful = jump(j, CC_A);
+    } else {
+        normal_lanes(j, type);
+        all_lanes(j, type);
+        d->doubtful = jump(j, CC_NE);
+    }
+    d->fine = j->p;
+}
+
+/* The lanes of XMM register x that are zero, to register to, which is not x. XMM4 is zero. */
+static void zero_lanes(struct jit *j, int to, int x, bool dbl)
+{
+    vector_const(j, 1, 0xdb, to, x, dbl ? ABS_D : ABS_S);
+    vector_rr(j, 1, dbl ? MAP2 | 0x29 : 0x76, to, to, 4);
+}
+
+/*
+ * XMM0 has zeros, or worse. Zeros are right if they come from zeros; otherwise they may be
+ * tiny results. XMM6 has the second operand. Continue behind this code if in doubt.
+ */
+static void emit_doubtful(struct jit *j, const struct detour *d)
+{
+    bool scalar = d->type == S_SCALAR || d->type == D_SCALAR, dbl = d->type == D_SCALAR || d->type == D_VECTOR;
+
+    land(j, d->doubtful);
+    if (d->zeros == NO_ZERO)
+        return;
+    zero_vector(j, 4);
+    if (scalar)
+        zero_vector(j, 1);                              /* only look at the lowest one */
+    zero_lanes(j, 3, 0, dbl);
+    if (d->zeros != ALL_ZEROS) {
+        get_vector(j, 5, d->rn);
+        zero_lanes(j, 7, 5, dbl);
+        if (d->zeros != IF_FIRST_IS) {
+            zero_lanes(j, 5, 6, dbl);
+            vector_rr(j, 1, 0xeb, 7, 7, 5);
+        }
+        if (d->zeros == IF_ALL_ARE) {
+            get_vector(j, 5, d->ra);
+            zero_lanes(j, 6, 5, dbl);
+            vector_rr(j, 1, 0xdb, 7, 7, 6);
+        }
+        vector_rr(j, 1, 0xdb, 3, 3, 7);
+    }
+    vector_rr(j, 1, 0xeb, 1, 1, 3);
+    if (scalar) {
+        vector_rr(j, 0, 0x50, RAX, 0, 1);
+        alu_imm(j, false, AND, RAX, 1);
+        set_target(jump(j, CC_NE), d->fine);
+    } else {
+        all_lanes(j, d->type);
+        set_target(jump(j, CC_E), d->fine);
+    }
+}
+
+/* Take the detour if a lane of XMM register a or b is a NaN. */
+static void check_nan(struct jit *j, struct detour *d, int a, int b)
+{
+    vector_rr(j, 0, 0xc2, 1, a, b);                     /* VCMPPS, unordered */
+    byte(j, 3);
+    vector_rr(j, 0, 0x50, RAX, 0, 1);
+    rr(j, false, TEST, RAX, RAX);
+    detour_if(j, d, CC_NE);
+}
+
+static void compare_fp(struct jit *j, int to, int a, int b, int how)
+{
+    vector_rr(j, 0, 0xc2, to, a, b);
+    byte(j, (unsigned)how);
+}
+
+enum { FP_ADD = 0x58, FP_MUL = 0x59, FP_SUB = 0x5c, FP_MIN = 0x5d, FP_DIV = 0x5e, FP_MAX = 0x5f, FP_SQRT = 0x51 };
+
+/* Arithmetic with two operands, of which the second is in XMM6, or three for fused (0 if not). */
+static void fp_arithmetic(struct jit *j, uint32_t op, enum fp_type type, int opcode, int fused, unsigned rd,
+                          unsigned rn, unsigned ra)
+{
+    static const int prefix[] = { [S_SCALAR] = 2, [D_SCALAR] = 3, [S_VECTOR] = 0, [S_PAIR] = 0, [D_VECTOR] = 1 };
+    bool dbl = type == D_SCALAR || type == D_VECTOR, scalar = type == S_SCALAR || type == D_SCALAR;
+    struct detour *d = fp_detour(j, op);
+    int zeros;
+
+    if (fused) {
+        /* to = to op first * second */
+        type == S_SCALAR ? vector_rm(j, 1, 0x6e, 0, 0, ra) : get_part(j, 0, ra, type != D_SCALAR && type != S_PAIR);
+        vector_rm(j, 1, MAP2 | (dbl ? WIDE : 0) | (fused + scalar), 0, 6, rn);
+        zeros = IF_ALL_ARE;
+        if (type == S_PAIR)
+            vector_rr(j, 2, 0x7e, 0, 0, 0);
+    } else {
+        if (type == S_SCALAR)
+            vector_rm(j, 1, 0x6e, 0, 0, rn);            /* VMOVD */
+        else
+            get_part(j, 0, rn, type != D_SCALAR && type != S_PAIR);
+        if (opcode == FP_DIV && type == S_PAIR)
+            vector_const(j, 1, 0xeb, 6, 6, FLOAT_ONE_HIGH);     /* rather than 0 / 0 */
+        vector_rr(j, prefix[type], opcode, 0, 0, 6);
+        zeros = opcode == FP_MUL ? IF_ONE_IS : opcode == FP_DIV ? IF_FIRST_IS : ALL_ZEROS;
+    }
+    check_result(j, d, type, zeros, rn, ra);
+    set_vector(j, 0, rd);
+    detour_returns(j, d);
+}
+
+static void get_operand(struct jit *j, int x, enum fp_type type, unsigned r)
+{
+    if (type == S_SCALAR)
+        vector_rm(j, 1, 0x6e, x, 0, r);
+    else
+        get_part(j, x, r, type != D_SCALAR && type != S_PAIR);
+}
+
+static bool fp_three_same(struct jit *j, uint32_t insn, uint32_t op)
+{
+    unsigned rd = bits(insn, 4, 0), n = bits(insn, 9, 5), m = bits(insn, 20, 16);
+    bool q = bit(insn, 30), dbl = bit(insn, 22);
+    unsigned kind = (unsigned)bit(insn, 29) << 5 | (unsigned)bit(insn, 23) << 4 | bits(insn, 13, 11);
+    enum fp_type type = dbl ? D_VECTOR : q ? S_VECTOR : S_PAIR;
+    struct detour *d;
+    int opcode = 0, fused = 0;
+
+    if (dbl && !q)
+        return false;
+    switch (kind) {
+    case 0x01: fused = 0xb8; break;                     /* FMLA, FMLS */
+    case 0x11: fused = 0xbc; break;
+    case 0x02: opcode = FP_ADD; break;
+    case 0x12: opcode = FP_SUB; break;
+    case 0x23: opcode = FP_MUL; break;
+    case 0x27: opcode = FP_DIV; break;
+    }
+    if (opcode || fused) {
+        get_part(j, 6, m, q);
+        fp_arithmetic(j, op, type, opcode, fused, rd, n, rd);
+        return true;
+    }
+    if (dbl)
+        return false;
+    switch (kind) {
+    case 0x00: case 0x06: case 0x10: case 0x16: {       /* FMAXNM, FMAX, FMINNM, FMIN */
+        bool max = kind < 0x10;
+
+        d = fp_detour(j, op);
+        get_part(j, 5, n, q);
+        get_part(j, 6, m, q);
+        check_nan(j, d, 5, 6);
+        /* Of equal ones the host returns the second, but +0 is greater than -0. */
+        vector_rr(j, 0, max ? FP_MAX : FP_MIN, 0, 5, 6);
+        compare_fp(j, 1, 5, 6, 0);
+        vector_rr(j, 1, max ? 0xdb : 0xeb, 3, 5, 6);
+        vector_rr(j, 1, MAP3 | 0x4a, 0, 0, 3);          /* VBLENDVPS */
+        byte(j, 1 << 4);
+        break;
+    }
+    case 0x04: case 0x24: case 0x34:                    /* FCMEQ, FCMGE, FCMGT */
+        d = fp_detour(j, op);
+        get_part(j, 5, n, q);
+        get_part(j, 6, m, q);
+        check_nan(j, d, 5, 6);
+        kind == 0x04 ? compare_fp(j, 0, 5, 6, 0) : compare_fp(j, 0, 6, 5, kind == 0x24 ? 2 : 1);
+        break;
+    default:
+        return false;
+    }
+    finish_vector(j, q, rd);
+    detour_returns(j, d);
+    return true;
+}
+
+static bool fp_by_element(struct jit *j, uint32_t insn, uint32_t op)
+{
+    unsigned rd = bits(insn, 4, 0), n = bits(insn, 9, 5), m = bits(insn, 20, 16), opc = bits(insn, 15, 12), index;
+    bool q = bit(insn, 30), dbl = bit(insn, 22);
+
+    if (bit(insn, 29) || !bit(insn, 23) || (dbl && (!q || bit(insn, 21))) || (opc != 1 && opc != 5 && opc != 9))
+        return false;
+    index = dbl ? bit(insn, 11) : (unsigned)bit(insn, 11) << 1 | bit(insn, 21);
+    vex_rm(j, 1, 2, dbl ? 0x59 : 0x58, 6, 0, RBX, -1, vector_disp(m) + (int)(index << (dbl ? 3 : 2)));  /* VPBROADCAST */
+    if (!q)
+        vector_rr(j, 2, 0x7e, 6, 0, 6);
+    fp_arithmetic(j, op, dbl ? D_VECTOR : q ? S_VECTOR : S_PAIR, FP_MUL, opc == 9 ? 0 : opc == 1 ? 0xb8 : 0xbc, rd, n, rd);
+    return true;
+}
+
+/* Conversion to an integer: the host has a value of its own for all that does not fit. */
+static bool fp_to_general(struct jit *j, uint32_t insn, uint32_t op)
+{
+    unsigned rd = bits(insn, 4, 0), n = bits(insn, 9, 5);
+    bool dbl = bit(insn, 22), sf = bit(insn, 31);
+    struct detour *d = fp_detour(j, op);
+    int h;
+
+    vex(j, sf, dbl ? 3 : 2, 1, 0x2c, RAX, 0, 0, RBX);   /* VCVTTSS2SI, VCVTTSD2SI */
+    memory_operand(j, RAX, RBX, -1, 0, vector_disp(n));
+    if (sf) {
+        mov_imm(j, RCX, 1ull << 63);
+        rr(j, true, CMP, RCX, RAX);
+    } else {
+        alu_imm(j, false, CMP, RAX, INT32_MIN);
+    }
+    detour_if(j, d, CC_E);
+    h = def(j, dest(rd));
+    mov(j, true, h, RAX);
+    detour_returns(j, d);
+    return true;
+}
+
+static bool fp_scalar(struct jit *j, uint32_t insn, uint32_t op)
+{
+    unsigned rd = bits(insn, 4, 0), n = bits(insn, 9, 5), m = bits(insn, 20, 16);
+    bool dbl = bit(insn, 22), sf = bit(insn, 31);
+    enum fp_type type = dbl ? D_SCALAR : S_SCALAR;
+    static const uint8_t two[] = { FP_MUL, FP_DIV, FP_ADD, FP_SUB };
+    static const uint8_t fused[] = { 0xb8, 0xbc, 0xbe, 0xba };  /* FMADD, FMSUB, FNMADD, FNMSUB */
+    struct detour *d;
+
+    if (bit(insn, 23))
+        return false;
+    if ((insn & 0x7f000000) == 0x1f000000) {
+        if (sf)
+            return false;
+        get_operand(j, 6, type, m);
+        fp_arithmetic(j, op, type, 0, fused[(unsigned)bit(insn, 21) << 1 | bit(insn, 15)], rd, n, bits(insn, 14, 10));
+        return true;
+    }
+    if ((insn & 0x7f20fc00) == 0x1e200000) {
+        switch (m) {
+        case 0x02: case 0x03: {                         /* SCVTF, UCVTF */
+            int h = use(j, (int)n);
+
+            if (m == 3 && sf)
+                return false;
+            d = fp_detour(j, op);
+            if (m == 3) {
+                rr(j, false, MOV, h, RAX);              /* clears the upper half */
+                h = RAX;
+            }
+            zero_vector(j, 0);
+            vex_rr(j, sf || m == 3, dbl ? 3 : 2, 1, 0x2a, 0, 0, h);     /* VCVTSI2SS, VCVTSI2SD */
+            set_vector(j, 0, rd);
+            detour_returns(j, d);
+            return true;
+        }
+        case 0x18:
+            return fp_to_general(j, insn, op);
+        }
+        return false;
+    }
+    if (sf || !bit(insn, 21))
+        return false;
+    if ((insn & 0x7f207c00) == 0x1e204000) {
+        switch (bits(insn, 20, 15)) {
+        case 0x01: case 0x02: {                         /* FABS, FNEG */
+            bool neg = bit(insn, 16);
+
+            get_operand(j, 0, type, n);
+            vector_const(j, 1, neg ? 0xef : 0xdb, 0, 0, neg ? (dbl ? LOW_SIGN_D : LOW_SIGN_S) : dbl ? ABS_D : ABS_S);
+            set_vector(j, 0, rd);
+            return true;
+        }
+        case 0x03:                                      /* FSQRT */
+            get_operand(j, 6, type, n);
+            d = fp_detour(j, op);
+            zero_vector(j, 0);
+            vector_rr(j, dbl ? 3 : 2, FP_SQRT, 0, 0, 6);
+            check_result(j, d, type, IF_FIRST_IS, n, 0);
+            break;
+        case 0x04:                                      /* FCVT, to single */
+            if (!dbl)
+                return false;
+            d = fp_detour(j, op);
+            zero_vector(j, 0);
+            vector_rm(j, 3, 0x5a, 0, 0, n);
+            check_result(j, d, S_SCALAR, NO_ZERO, n, 0);
+            break;
+        case 0x05:                                      /* and to double */
+            if (dbl)
+                return false;
+            d = fp_detour(j, op);
+            zero_vector(j, 0);
+            vector_rm(j, 2, 0x5a, 0, 0, n);
+            check_result(j, d, D_SCALAR, ALL_ZEROS, n, 0);
+            break;
+        default:
+            return false;
+        }
+        set_vector(j, 0, rd);
+        detour_returns(j, d);
+        return true;
+    }
+    if ((insn & 0x7f20fc07) == 0x1e202000) {            /* FCMP, FCMPE */
+        d = fp_detour(j, op);
+        get_operand(j, 0, type, n);
+        if (bit(insn, 3))
+            zero_vector(j, 1);
+        else
+            get_operand(j, 1, type, m);
+        vector_rr(j, dbl, 0x2e, 0, 0, 1);               /* VUCOMISS, VUCOMISD */
+        detour_if(j, d, CC_P);
+        setcc_mem(j, CC_B, CPU(n));
+        setcc_mem(j, CC_E, CPU(z));
+        setcc_mem(j, CC_AE, CPU(c));
+        opcode(j, false, 0xc6, 0, 0, RBX, false);
+        memory_operand(j, 0, RBX, -1, 0, CPU(v));
+        byte(j, 0);
+        detour_returns(j, d);
+        /* After the detour the host's flags would be others. */
+        j->flags = NONE;
+        return true;
+    }
+    if ((insn & 0x7f201fe0) == 0x1e201000) {            /* FMOV with an immediate */
+        mov_imm(j, RAX, fp_expand_imm(dbl ? FP_DOUBLE : FP_SINGLE, bits(insn, 20, 13)));
+        vex_rr(j, true, 1, 1, 0x6e, 0, 0, RAX);
+        set_vector(j, 0, rd);
+        return true;
+    }
+    if (bits(insn, 11, 10) == 3) {                      /* FCSEL */
+        int cc = condition(j, bits(insn, 15, 12));
+        uint8_t *skip = NULL;
+
+        get_operand(j, 0, type, cc == NEVER ? m : n);
+        if (cc < ALWAYS) {
+            skip = jump(j, cc);
+            get_operand(j, 0, type, m);
+            land(j, skip);
+        }
+        set_vector(j, 0, rd);
+        return true;
+    }
+    if (bits(insn, 11, 10) == 2 && bits(insn, 15, 12) < 4) {
+        get_operand(j, 6, type, m);
+        fp_arithmetic(j, op, type, two[bits(insn, 15, 12)], 0, rd, n, 0);
+        return true;
+    }
+    return false;
+}
+
+/* ---- More on integers ---- */
+
+/* XMM0 = the elements of half of a register, widened. */
+static void widen(struct jit *j, int x, unsigned r, unsigned size, bool u, bool upper)
+{
+    static const int ops[2][3] = { { 0x20, 0x23, 0x25 }, { 0x30, 0x33, 0x35 } };
+
+    vex_rm(j, 1, 2, ops[u][size], x, 0, RBX, -1, vector_disp(r) + (upper ? 8 : 0));     /* VPMOVSX, VPMOVZX */
+}
+
+static bool three_different(struct jit *j, uint32_t insn)
+{
+    static const int add[] = { 0xfd, 0xfe, 0xd4 }, sub[] = { 0xf9, 0xfa, 0xfb };
+    unsigned size = bits(insn, 23, 22), rd = bits(insn, 4, 0), n = bits(insn, 9, 5), m = bits(insn, 20, 16);
+    unsigned kind = bits(insn, 15, 12);
+    bool q = bit(insn, 30), u = bit(insn, 29), wide = kind == 1 || kind == 3;
+
+    if (size == 3 || !(1u << kind & 0x150f))
+        return false;
+    if (wide)
+        get_vector(j, 0, n);
+    else
+        widen(j, 0, n, size, u, q);
+    widen(j, 1, m, size, u, q);
+    if (kind < 4) {
+        vector_rr(j, 1, (kind & 2 ? sub : add)[size], 0, 0, 1);
+    } else {
+        vector_rr(j, 1, size == 0 ? 0xd5 : size == 1 ? MAP2 | 0x40 : u ? 0xf4 : MAP2 | 0x28, 0, 0, 1);
+        if (kind != 12) {                               /* MLAL, MLSL */
+            get_vector(j, 1, rd);
+            vector_rr(j, 1, (kind == 10 ? sub : add)[size], 0, 1, 0);
+        }
+    }
+    set_vector(j, 0, rd);
+    return true;
+}
+
+/* The lower halves of the elements of XMM0, to the lower half or behind that of Vd. */
+static void narrow(struct jit *j, unsigned size, bool upper, unsigned rd)
+{
+    if (size == 2) {
+        vector_rr(j, 1, 0x70, 0, 0, 0);                 /* VPSHUFD */
+        byte(j, 0x08);
+        vector_rr(j, 2, 0x7e, 0, 0, 0);
+    } else {
+        vector_const(j, 1, MAP2 | 0x00, 0, 0, size ? NARROW_S : NARROW_H);
+    }
+    if (upper) {
+        get_low(j, 1, rd);
+        vector_rr(j, 1, 0x6c, 0, 1, 0);
+    }
+    set_vector(j, 0, rd);
+}
+
+static bool permute(struct jit *j, uint32_t insn)
+{
+    static const int low_halves[] = { 0x60, 0x61, 0x62, 0x6c }, high_halves[] = { 0x68, 0x69, 0x6a, 0x6d };
+    unsigned size = bits(insn, 23, 22), rd = bits(insn, 4, 0), n = bits(insn, 9, 5), m = bits(insn, 20, 16);
+    unsigned kind = bits(insn, 13, 12);
+    bool q = bit(insn, 30), second = bit(insn, 14);
+
+    if (!kind || (size == 3 && !q))
+        return false;
+    if (size == 3 || (size == 2 && !q))
+        kind = 3;                                       /* they are all the same */
+    get_part(j, 0, n, q);
+    if (kind == 3) {                                    /* ZIP */
+        get_part(j, 1, m, q);
+        vector_rr(j, 1, (q && second ? high_halves : low_halves)[size], 0, 0, 1);
+        if (!q && second)
+            shift_vector(j, 0x73, 3, 0, 0, 8);
+    } else if (kind == 1 && size == 2) {                /* UZP */
+        vector_rm(j, 0, 0xc6, 0, 0, m);                 /* VSHUFPS */
+        byte(j, second ? 0xdd : 0x88);
+    } else if (kind == 1) {
+        get_part(j, 1, m, q);
+        for (int x = 0; x < 2; x++) {
+            if (second)
+                shift_vector(j, size ? 0x72 : 0x71, 2, x, x, 8u << size);
+            vector_const(j, 1, MAP2 | 0x00, x, x, size ? NARROW_S : NARROW_H);
+        }
+        vector_rr(j, 1, q ? 0x6c : 0x62, 0, 0, 1);
+    } else {                                            /* TRN */
+        int shift = size == 2 ? 0x73 : 0x72;
+
+        if (!size)
+            return false;
+        get_part(j, 1, m, q);
+        if (second)
+            shift_vector(j, shift, 2, 0, 0, 8u << size);
+        else
+            shift_vector(j, shift, 6, 1, 1, 8u << size);
+        vector_rr(j, 1, MAP3 | 0x0e, 0, 0, 1);          /* VPBLENDW */
+        byte(j, size == 2 ? 0xcc : 0xaa);
+    }
+    finish_vector(j, q, rd);
+    return true;
+}
+
+static bool table(struct jit *j, uint32_t insn)
+{
+    unsigned n = bits(insn, 9, 5), m = bits(insn, 20, 16);
+
+    if (bits(insn, 23, 22) || bit(insn, 12) || bit(insn, 14))
+        return false;
+    get_vector(j, 3, m);
+    vector_const(j, 1, 0xdc, 1, 3, TABLE_LIMIT);        /* VPADDUSB: above 15 the highest bit is set */
+    get_vector(j, 0, n);
+    vector_rr(j, 1, MAP2 | 0x00, 0, 0, 1);
+    if (bit(insn, 13)) {
+        vector_const(j, 1, 0xf8, 3, 3, SIXTEEN);
+        vector_const(j, 1, 0xdc, 3, 3, TABLE_LIMIT);
+        get_vector(j, 1, (n + 1) % 32);
+        vector_rr(j, 1, MAP2 | 0x00, 1, 1, 3);
+        vector_rr(j, 1, 0xeb, 0, 0, 1);
+    }
+    finish_vector(j, bit(insn, 30), bits(insn, 4, 0));
+    return true;
+}
+
+static bool two_misc(struct jit *j, uint32_t insn, uint32_t op)
+{
+    static const int eq[] = { 0x74, 0x75, 0x76, MAP2 | 0x29 }, gt[] = { 0x64, 0x65, 0x66, MAP2 | 0x37 };
+    static const int sub[] = { 0xf8, 0xf9, 0xfa, 0xfb };
+    unsigned size = bits(insn, 23, 22), rd = bits(insn, 4, 0), n = bits(insn, 9, 5), kind = bits(insn, 16, 12);
+    bool q = bit(insn, 30), u = bit(insn, 29);
+    struct detour *d;
+
+    if (size == 3 && !q)
+        return false;
+    kind |= (unsigned)u << 5;
+    if ((kind & 31) >= 0x0c && (kind & 31) != 0x12 && (kind & 31) != 0x14 && (kind & 31) != 0x13) {
+        bool dbl = size & 1;
+        enum constant c;
+
+        if (dbl && !q)
+            return false;
+        kind |= (size >> 1) << 6;
+        if (kind == 0x4f || kind == 0x6f) {             /* FABS, FNEG */
+            c = kind == 0x4f ? (dbl ? ABS_D : ABS_S) : dbl ? SIGN_D : SIGN_S;
+            get_part(j, 0, n, q);
+            vector_const(j, 1, kind == 0x4f ? 0xdb : 0xef, 0, 0, c);
+            finish_vector(j, q, rd);
+            return true;
+        }
+        if (dbl)
+            return false;
+        switch (kind) {
+        case 0x4c: case 0x4d: case 0x4e: case 0x6c: case 0x6d:      /* compare with zero: GT, EQ, LT, GE, LE */
+            d = fp_detour(j, op);
+            get_part(j, 5, n, q);
+            zero_vector(j, 6);
+            check_nan(j, d, 5, 5);
+            if (kind == 0x4c || kind == 0x6c)
+                compare_fp(j, 0, 6, 5, kind == 0x4c ? 1 : 2);
+            else
+                compare_fp(j, 0, 5, 6, kind == 0x4d ? 0 : kind == 0x4e ? 1 : 2);
+            break;
+        case 0x18: case 0x58: case 0x19: case 0x59: case 0x79:      /* FRINTN, FRINTP, FRINTM, FRINTZ, FRINTI */
+            d = fp_detour(j, op);
+            get_part(j, 5, n, q);
+            check_nan(j, d, 5, 5);
+            vector_rr(j, 1, MAP3 | 0x08, 0, 0, 5);                  /* VROUNDPS */
+            byte(j, 8 | (kind == 0x58 ? 2 : kind == 0x19 ? 1 : kind == 0x59 ? 3 : 0));
+            break;
+        case 0x1d:                                                  /* SCVTF */
+            d = fp_detour(j, op);
+            get_part(j, 0, n, q);
+            vector_rr(j, 0, 0x5b, 0, 0, 0);                         /* VCVTDQ2PS */
+            break;
+        case 0x5b:                                                  /* FCVTZS */
+            d = fp_detour(j, op);
+            get_part(j, 0, n, q);
+            vector_rr(j, 2, 0x5b, 0, 0, 0);                         /* VCVTTPS2DQ */
+            vector_const(j, 1, 0x76, 1, 0, SIGN_S);
+            vector_rr(j, 0, 0x50, RAX, 0, 1);
+            rr(j, false, TEST, RAX, RAX);
+            detour_if(j, d, CC_NE);
+            break;
+        case 0x7f:                                                  /* FSQRT */
+            get_part(j, 6, n, q);
+            d = fp_detour(j, op);
+            vector_rr(j, 0, FP_SQRT, 0, 0, 6);
+            check_result(j, d, q ? S_VECTOR : S_PAIR, IF_FIRST_IS, n, 0);
+            break;
+        default:
+            return false;
+        }
+        finish_vector(j, q, rd);
+        detour_returns(j, d);
+        return true;
+    }
+    if (kind == 0x12) {                                 /* XTN */
+        if (size == 3)
+            return false;
+        get_vector(j, 0, n);
+        narrow(j, size, q, rd);
+        return true;
+    }
+    if (kind == 0x33) {                                 /* SHLL */
+        if (size == 3)
+            return false;
+        widen(j, 0, n, size, true, q);
+        shift_vector(j, 0x71 + (int)size, 6, 0, 0, 8u << size);
+        set_vector(j, 0, rd);
+        return true;
+    }
+    if (kind == 0x25 && size)
+        return false;
+    get_part(j, 0, n, q);
+    switch (kind) {
+    case 0x25: invert_vector(j, 0); break;              /* NOT */
+    case 0x08: case 0x29:                               /* CMGT, and CMLE, with zero */
+        zero_vector(j, 1);
+        vector_rr(j, 1, gt[size], 0, 0, 1);
+        if (kind == 0x29)
+            invert_vector(j, 0);
+        break;
+    case 0x0a: case 0x28:                               /* CMLT, CMGE */
+        zero_vector(j, 1);
+        vector_rr(j, 1, gt[size], 0, 1, 0);
+        if (kind == 0x28)
+            invert_vector(j, 0);
+        break;
+    case 0x09:                                          /* CMEQ */
+        zero_vector(j, 1);
+        vector_rr(j, 1, eq[size], 0, 0, 1);
+        break;
+    case 0x2b:                                          /* NEG */
+        zero_vector(j, 1);
+        vector_rr(j, 1, sub[size], 0, 1, 0);
+        break;
+    case 0x0b:                                          /* ABS */
+        if (size == 3)
+            return false;
+        vector_rr(j, 1, MAP2 | (0x1c + (int)size), 0, 0, 0);
+        break;
+    default:
+        return false;
+    }
+    finish_vector(j, q, rd);
+    return true;
+}
+
 static bool three_same(struct jit *j, uint32_t insn)
 {
-    unsigned size = bits(insn, 23, 22), n = bits(insn, 9, 5), m = bits(insn, 20, 16);
+    unsigned size = bits(insn, 23, 22), rd = bits(insn, 4, 0), n = bits(insn, 9, 5), m = bits(insn, 20, 16);
     bool u = bit(insn, 29), q = bit(insn, 30);
     static const int16_t add[] = { 0xfc, 0xfd, 0xfe, 0xd4 }, sub[] = { 0xf8, 0xf9, 0xfa, 0xfb };
     static const int16_t eq[] = { 0x74, 0x75, 0x76, 0x129 }, gt[] = { 0x64, 0x65, 0x66, 0x137 };
@@ -1406,8 +2118,19 @@ static bool three_same(struct jit *j, uint32_t insn)
 
     switch (bits(insn, 15, 11)) {
     case 3:
-        if (u && size)                                  /* BSL, BIT, BIF */
-            return false;
+        if (u && size) {                                /* BSL, BIT, BIF */
+            get_vector(j, 0, n);
+            get_vector(j, 1, size == 1 ? m : rd);
+            vector_rr(j, 1, 0xef, 0, 0, 1);
+            if (size == 3) {
+                get_vector(j, 3, m);
+                vector_rr(j, 1, 0xdf, 0, 3, 0);         /* VPANDN inverts the first */
+            } else {
+                vector_rm(j, 1, 0xdb, 0, 0, size == 1 ? rd : m);
+            }
+            vector_rr(j, 1, 0xef, 0, 0, 1);
+            break;
+        }
         if (u)
             vector_op(j, 0xef, n, m);                   /* EOR */
         else if (size == 0)
@@ -1416,13 +2139,23 @@ static bool three_same(struct jit *j, uint32_t insn)
             vector_op(j, 0xdf, m, n);                   /* BIC: VPANDN inverts the first */
         else if (size == 2)
             vector_op(j, 0xeb, n, m);                   /* ORR */
-        else
-            return false;
+        else {                                          /* ORN */
+            get_vector(j, 0, m);
+            invert_vector(j, 0);
+            vector_rm(j, 1, 0xeb, 0, 0, n);
+        }
         break;
-    case 6:
-        if (u || (size == 3 && !q))
+    case 6: case 7:                                     /* CMGT, CMHI, CMGE, CMHS */
+        if (size == 3 && (u || !q))
             return false;
-        vector_op(j, gt[size], n, m);
+        if (!u) {
+            bit(insn, 11) ? vector_op(j, gt[size], m, n) : vector_op(j, gt[size], n, m);
+        } else {                                        /* the smaller one is ... */
+            vector_op(j, min[1][size], n, m);
+            vector_rm(j, 1, eq[size], 0, 0, bit(insn, 11) ? m : n);
+        }
+        if (u != bit(insn, 11))
+            invert_vector(j, 0);
         break;
     case 12: case 13:
         if (size == 3)
@@ -1434,20 +2167,31 @@ static bool three_same(struct jit *j, uint32_t insn)
             return false;
         vector_op(j, u ? sub[size] : add[size], n, m);
         break;
-    case 17:
-        if (!u || (size == 3 && !q))
+    case 17:                                            /* CMEQ, CMTST */
+        if (size == 3 && !q)
             return false;
-        vector_op(j, eq[size], n, m);
+        if (u) {
+            vector_op(j, eq[size], n, m);
+        } else {
+            vector_op(j, 0xdb, n, m);
+            zero_vector(j, 1);
+            vector_rr(j, 1, eq[size], 0, 0, 1);
+            invert_vector(j, 0);
+        }
         break;
-    case 19:
-        if (u || size == 0 || size == 3)
+    case 18: case 19:                                   /* MLA, MLS, MUL */
+        if (size == 0 || size == 3 || (u && bit(insn, 11)))
             return false;
         vector_op(j, mul[size], n, m);
+        if (!bit(insn, 11)) {
+            get_vector(j, 1, rd);
+            vector_rr(j, 1, (u ? sub : add)[size], 0, 1, 0);
+        }
         break;
     default:
         return false;
     }
-    finish_vector(j, q, bits(insn, 4, 0));
+    finish_vector(j, q, rd);
     return true;
 }
 
@@ -1456,7 +2200,8 @@ static bool copy(struct jit *j, uint32_t insn)
 {
     unsigned imm5 = bits(insn, 20, 16), size, index, n = bits(insn, 9, 5), rd = bits(insn, 4, 0);
     bool q = bit(insn, 30);
-    static const int broadcast[] = { 0x78, 0x79, 0x58, 0x59 }, stores[] = { STOREB, STOREH, MOV, MOV };
+    static const int broadcast[] = { 0x78, 0x79, 0x58, 0x59 };
+    static const int insert[] = { MAP3 | 0x20, 0xc4, MAP3 | 0x22, MAP3 | WIDE | 0x22 };     /* VPINSR */
     int at, h;
 
     if (!(imm5 & 15))
@@ -1465,10 +2210,13 @@ static bool copy(struct jit *j, uint32_t insn)
     index = imm5 >> (size + 1);
     at = vector_disp(n) + (int)(index << size);
     if (bit(insn, 29)) {                                /* INS from an element */
-        if (!q || j->cpu->m->max_vl > 16)               /* it would have to clear the rest */
+        if (!q)
             return false;
         load_from(j, RDX, size, false, true, vector_disp(n) + (int)(bits(insn, 14, 11) >> size << size));
-        rm(j, size == 3, stores[size], RDX, RBX, vector_disp(rd) + (int)(index << size));
+        get_vector(j, 0, rd);
+        vector_rr(j, 1, insert[size], 0, 0, RDX);
+        byte(j, index);
+        set_vector(j, 0, rd);
         return true;
     }
     switch (bits(insn, 14, 11)) {
@@ -1485,10 +2233,13 @@ static bool copy(struct jit *j, uint32_t insn)
         finish_vector(j, q, rd);
         return true;
     case 3:                                             /* INS from a general register */
-        if (!q || j->cpu->m->max_vl > 16)
+        if (!q)
             return false;
         h = use(j, (int)n);
-        rm(j, size == 3, stores[size], h, RBX, vector_disp(rd) + (int)(index << size));
+        get_vector(j, 0, rd);
+        vector_rr(j, 1, insert[size], 0, 0, h);
+        byte(j, index);
+        set_vector(j, 0, rd);
         return true;
     case 7:                                             /* UMOV */
         if (q != (size == 3))
@@ -1504,39 +2255,133 @@ static bool copy(struct jit *j, uint32_t insn)
     return false;
 }
 
-static bool shift_by_constant(struct jit *j, uint32_t insn)
+static bool shift_by_constant(struct jit *j, uint32_t insn, uint32_t op)
 {
     unsigned immh = bits(insn, 22, 19), amount = bits(insn, 22, 16), size, width;
-    unsigned kind = bits(insn, 15, 11);
+    unsigned kind = bits(insn, 15, 11), n = bits(insn, 9, 5), rd = bits(insn, 4, 0);
     bool u = bit(insn, 29), q = bit(insn, 30);
-    static const int ops[] = { 0, 0x71, 0x72, 0x73 };
+    static const int ops[] = { 0x71, 0x71, 0x72, 0x73 }, add[] = { 0xfc, 0xfd, 0xfe, 0xd4 };
 
     if (!immh)
         return false;
     size = 31 - (unsigned)__builtin_clz(immh);
     width = 8u << size;
-    if (size == 0 || (size == 3 && !q))
-        return false;
-    if (kind == 0 && (u || size < 3)) {                 /* USHR, SSHR */
+    switch (kind) {
+    case 0: case 2:                                     /* USHR, SSHR, USRA, SSRA */
+        if ((size == 3 && (!q || !u)) || (size == 0 && !u))
+            return false;
         amount = 2 * width - amount;
-        kind = u ? 2 : 4;
-    } else if (kind == 10 && !u) {                      /* SHL */
+        get_vector(j, 0, n);
+        shift_vector(j, ops[size], u ? 2 : 4, 0, 0, amount);
+        if (size == 0) {
+            mov_imm(j, RAX, 0xffu >> amount);
+            vex_rr(j, false, 1, 1, 0x6e, 1, 0, RAX);
+            vector_rr(j, 1, MAP2 | 0x78, 1, 0, 1);      /* VPBROADCASTB */
+            vector_rr(j, 1, 0xdb, 0, 0, 1);
+        }
+        if (kind == 2)
+            vector_rm(j, 1, add[size], 0, 0, rd);
+        break;
+    case 10:                                            /* SHL */
+        if (u || (size == 3 && !q))
+            return false;
         amount -= width;
-        kind = 6;
-    } else {
+        get_vector(j, 0, n);
+        shift_vector(j, ops[size], 6, 0, 0, amount);
+        if (size == 0) {
+            mov_imm(j, RAX, 0xffu << amount & 0xff);
+            vex_rr(j, false, 1, 1, 0x6e, 1, 0, RAX);
+            vector_rr(j, 1, MAP2 | 0x78, 1, 0, 1);
+            vector_rr(j, 1, 0xdb, 0, 0, 1);
+        }
+        break;
+    case 16:                                            /* SHRN */
+        if (u || size == 3)
+            return false;
+        get_vector(j, 0, n);
+        shift_vector(j, ops[size + 1], 2, 0, 0, 2 * width - amount);
+        narrow(j, size, q, rd);
+        return true;
+    case 20:                                            /* SSHLL, USHLL */
+        if (size == 3)
+            return false;
+        widen(j, 0, n, size, u, q);
+        if (amount - width)
+            shift_vector(j, ops[size + 1], 6, 0, 0, amount - width);
+        set_vector(j, 0, rd);
+        return true;
+    case 28: case 31: {                                 /* SCVTF, FCVTZS with fixed point, single precision */
+        unsigned scale = 2 * width - amount;
+        struct detour *d;
+
+        if (size != 2 || u)
+            return false;
+        d = fp_detour(j, op);
+        get_part(j, 0, n, q);
+        if (kind == 28)
+            vector_rr(j, 0, 0x5b, 0, 0, 0);             /* VCVTDQ2PS */
+        mov_imm(j, RAX, (kind == 28 ? 127 - scale : 127 + scale) << 23);
+        vex_rr(j, false, 1, 1, 0x6e, 1, 0, RAX);
+        vector_rr(j, 1, MAP2 | 0x18, 1, 0, 1);          /* VBROADCASTSS */
+        vector_rr(j, 0, FP_MUL, 0, 0, 1);
+        if (kind == 31) {
+            vector_rr(j, 2, 0x5b, 0, 0, 0);             /* VCVTTPS2DQ */
+            vector_const(j, 1, 0x76, 1, 0, SIGN_S);
+            vector_rr(j, 0, 0x50, RAX, 0, 1);
+            rr(j, false, TEST, RAX, RAX);
+            detour_if(j, d, CC_NE);
+        }
+        finish_vector(j, q, rd);
+        detour_returns(j, d);
+        return true;
+    }
+    default:
         return false;
     }
-    vex_rm(j, 2, 1, 0x6f, 0, 0, RBX, -1, vector_disp(bits(insn, 9, 5)));
-    vex_rr(j, false, 1, 1, ops[size], (int)kind, 0, 0);
-    byte(j, amount);
-    finish_vector(j, q, bits(insn, 4, 0));
+    finish_vector(j, q, rd);
     return true;
 }
 
-static bool vector(struct jit *j, uint32_t insn)
+static bool vector(struct jit *j, uint32_t insn, uint32_t op)
 {
     unsigned rd = bits(insn, 4, 0), n = bits(insn, 9, 5);
+    bool q = bit(insn, 30);
     uint64_t constant;
+
+    if ((insn & 0xbf208c00) == 0x0e000000)
+        return table(j, insn);
+    if ((insn & 0xbf208c00) == 0x0e000800)
+        return permute(j, insn);
+    if ((insn & 0xbf208400) == 0x2e000000) {            /* EXT */
+        unsigned from = bits(insn, 14, 11), m = bits(insn, 20, 16);
+
+        if (bits(insn, 23, 22) || (!q && from > 7))
+            return false;
+        if (q) {
+            get_vector(j, 0, m);
+            vector_rm(j, 1, MAP3 | 0x0f, 0, 0, n);      /* VPALIGNR */
+            byte(j, from);
+        } else {
+            get_low(j, 0, n);
+            get_low(j, 1, m);
+            vector_rr(j, 1, 0x6c, 0, 0, 1);             /* VPUNPCKLQDQ */
+            shift_vector(j, 0x73, 3, 0, 0, from);       /* VPSRLDQ */
+        }
+        finish_vector(j, q, rd);
+        return true;
+    }
+    if ((insn & 0x9f3e0c00) == 0x0e200800)
+        return two_misc(j, insn, op);
+    if ((insn & 0x9f200c00) == 0x0e200000)
+        return three_different(j, insn);
+    if ((insn & 0x9f20c400) == 0x0e20c400)
+        return fp_three_same(j, insn, op);
+    if ((insn & 0x9f000400) == 0x0f000000)
+        return fp_by_element(j, insn, op);
+    if ((insn & 0xff000000) == 0x1e000000 || (insn & 0xff000000) == 0x9e000000 || (insn & 0xff000000) == 0x1f000000) {
+        if (fp_scalar(j, insn, op))
+            return true;
+    }
 
     if ((insn & 0x9f200400) == 0x0e200400)
         return three_same(j, insn);
@@ -1553,7 +2398,7 @@ static bool vector(struct jit *j, uint32_t insn)
         return true;
     }
     if ((insn & 0x9f800400) == 0x0f000400)
-        return shift_by_constant(j, insn);
+        return shift_by_constant(j, insn, op);
     switch (insn >> 10) {
     case 0x9e660000 >> 10: case 0x1e260000 >> 10:       /* FMOV to general registers */
         load_from(j, def(j, dest(rd)), insn >> 31 ? 3 : 2, false, true, vector_disp(n));
@@ -1857,7 +2702,7 @@ static uint32_t translate(struct jit *j, struct cpu *cpu, unsigned offset)
         case 8: case 9: done = dp_imm(j, insn, op); break;
         case 5: case 13: done = dp_reg(j, insn); break;
         case 4: case 6: case 12: case 14: done = load_store(j, insn, address(op)); break;
-        case 7: case 15: done = vector(j, insn); break;
+        case 7: case 15: done = vector(j, insn, address(op)); break;
         case 10: case 11:
             if ((insn & ~31u) == 0xd53bd040) {          /* MRS TPIDR_EL0 */
                 rm(j, true, LOAD, def(j, dest(bits(insn, 4, 0))), RBX, CPU(tpidr));
@@ -2185,11 +3030,12 @@ struct jit *jit_new(void)
     madvise(j->base, CODE_SIZE, MADV_HUGEPAGE);
     pthread_mutex_init(&j->lock, NULL);
     j->generation = 1;
-    j->p = j->base;
+    memcpy(j->base, constants, sizeof(constants));
+    j->p = j->base + sizeof(constants);
     j->cold = j->base + CODE_SIZE;
     j->data = j->cold + COLD_SIZE;
     emit_shared(j);
-    j->start = j->p;
+    j->start = j->p = (uint8_t *)(((uintptr_t)j->p + 63) & ~63ull);
     return j;
 }
 
@@ -2236,6 +3082,7 @@ unsigned jit_run(struct cpu *cpu)
         __asm__ volatile("cpuid" : "+a"(leaf), "+c"(leaf2) : : "ebx", "edx", "memory");    /* forget fetched code */
     }
     memcpy(&enter, &j->enter, sizeof(enter));
+    cpu->jit_fp = cpu->fp.rm == RM_NEAREST && !cpu->fp.fz && (cpu->fp.flags & FPSR_IXC);
     cpu->jit_vectors = vectors_ready(cpu) && !(cpu->sctlr[cpu->el ? cpu->el : 1] >> 1 & 1);
     block = find_block(cpu);
     if (block != address(j->leave_step))

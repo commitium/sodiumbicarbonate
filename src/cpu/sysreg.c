@@ -373,7 +373,7 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
     case SR(3, 3, 4, 2, 6): cpu->ssbs = v >> 12 & 1; break;
     case SR(3, 3, 4, 2, 7): cpu->tco = v >> 25 & 1; break;
     case SR(3, 3, 4, 4, 0): cpu_set_fpcr(cpu, (uint32_t)v); break;
-    case SR(3, 3, 4, 4, 1): cpu->fp.flags = v & 0x0800009f; break;
+    case SR(3, 3, 4, 4, 1): cpu->fp.flags = v & 0x0800009f; cpu->jit_fp = false; break;
     case SR(3, 3, 14, 0, 0): break;                         /* CNTFRQ: informational */
     case SR(2, 0, 1, 0, 4):                                 /* OSLAR */
         cpu->oslsr = (cpu->oslsr & ~2ull) | (v & 1) << 1;

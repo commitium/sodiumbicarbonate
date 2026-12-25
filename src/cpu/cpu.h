@@ -151,8 +151,7 @@ struct cpu {
     unsigned landing_btype;         /* BTYPE after the last indirect branch, */
     int landing_left;               /* and jit_left then */
     bool jit_vectors;               /* vectors_ready(), and nothing checks alignment */
-    bool jit_fp;                    /* the host's floating point rounds the same way */
-    unsigned jit_csr;               /* room for the host's MXCSR */
+    bool jit_fp;                    /* floating point is as on the host; see jit.c */
 
     bool waiting;               /* in WFI */
     bool powered_down;          /* by a PSCI suspend; resumes as follows */
