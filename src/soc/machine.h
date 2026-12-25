@@ -69,6 +69,7 @@ struct machine {
     unsigned sleeping;          /* cores whose threads wait; with the lock */
     uint64_t next_wake;         /* when a timer of one of those fires, at the earliest */
     uint64_t next_tick;
+    uint64_t alarm;             /* when a device wants a tick, at the latest; UINT64_MAX for never */
     uint64_t limit;
     bool input;                 /* there may be more from the host's terminal */
     enum step_result result;
@@ -110,6 +111,9 @@ void machine_free(struct machine *m);
  * take turns, in the same way each time, or have a thread each if m->threaded.
  */
 enum step_result machine_run(struct machine *m, uint64_t limit);
+
+/* For devices: have tick() called at this time. With the lock. */
+void machine_alarm(struct machine *m, uint64_t at);
 
 /* Recompute one core's timer interrupt lines. */
 void machine_update_timers(struct cpu *cpu);

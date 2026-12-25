@@ -278,13 +278,14 @@ size_t fdt_build(const struct machine *m, uint8_t *buf, size_t size, const char 
 }
 
 /* The node that a patched tree is in. */
-enum where { ELSEWHERE, MEMORY, CHOSEN, CONSOLE };
+enum where { ELSEWHERE, MEMORY, CHOSEN, CONSOLE, STORAGE };
 
 static enum where identify(const char *name)
 {
     return !strncmp(name, "memory@", 7) ? MEMORY
          : !strcmp(name, "chosen") ? CHOSEN
-         : !strcmp(name, "uart@3bdd6000") ? CONSOLE : ELSEWHERE;
+         : !strcmp(name, "uart@3bdd6000") ? CONSOLE
+         : !strcmp(name, "ufs@3c2d0000") ? STORAGE : ELSEWHERE;
 }
 
 /* Is this a property that the patched tree must not have? */
@@ -371,6 +372,9 @@ size_t fdt_patch(const struct machine *m, const uint8_t *in, size_t len, uint8_t
             } else if (w == CONSOLE) {
                 prop_string(&b, "compatible", "snps,dw-apb-uart");
                 CELLS(&b, "clock-frequency", 200000000);
+            } else if (w == STORAGE) {
+                /* The bootloader has this from the factory: registers of the PHY and values. */
+                CELLS(&b, "phy-cal-data", 0);
             }
         } else if (token == END_NODE) {
             if (depth == 1)

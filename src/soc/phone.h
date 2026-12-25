@@ -7,9 +7,12 @@
 
 #include "mem/bus.h"
 #include "soc/cpm.h"
+#include "soc/frequencies.h"
 #include "soc/gsa.h"
 #include "soc/smmu.h"
 #include "soc/spmi.h"
+#include "soc/sst.h"
+#include "soc/ufs.h"
 #include "tree.h"
 
 struct machine;
@@ -22,6 +25,10 @@ struct phone {
     struct smmu **smmus;
     struct cpm cpm;
     struct gsa gsa;
+    struct sst sst;
+    struct frequencies frequencies;
+    struct ufs ufs;
+    unsigned ufs_power;                 /* the power manager's file for it */
     void **memory;                      /* what the devices are in */
     unsigned nmemory;
 };
@@ -29,6 +36,8 @@ struct phone {
 /* False, with a message, if something is wrong. */
 bool phone_init(struct phone *p, struct machine *m, const uint8_t *tree, size_t length);
 void phone_free(struct phone *p);
+/* Let time pass for the devices. Returns when to call this again; UINT64_MAX for never. */
+uint64_t phone_tick(struct phone *p);
 /* A firmware call that only the phone has. False if it is not one. */
 bool phone_call(struct phone *p, uint32_t function, uint64_t x[4]);
 

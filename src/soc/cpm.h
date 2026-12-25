@@ -19,6 +19,7 @@ struct cpm_clock {
 struct cpm_node {
     char name[16];                      /* padded with zeros */
     unsigned parent;
+    bool file, listed;                  /* not a folder; one that its folder lists */
     uint64_t value;
 };
 
@@ -35,10 +36,17 @@ struct cpm {
     struct cpm_setting *settings;       /* of the power chip */
     unsigned nclocks, nnodes, nsettings;
     int64_t time_offset;                /* of the real-time clock */
+    /* Told about writes to the files that somebody has to know of. */
+    void (*written)(void *owner, unsigned node, uint64_t value);
+    void *owner;
 };
 
 bool cpm_init(struct cpm *c, const struct tree *t, struct mailbox *out, bool verbose);
 void cpm_free(struct cpm *c);
+/* A file by its path. It exists from now on. */
+unsigned cpm_file(struct cpm *c, const char *path);
+/* Make a file that folders list. */
+void cpm_publish(struct cpm *c, const char *path, uint64_t value);
 /* A message for it: a mailbox_handler. */
 void cpm_message(void *cpm, struct mailbox *box, const uint32_t *message);
 

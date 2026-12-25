@@ -5,6 +5,8 @@
 #include <string.h>
 #include <time.h>
 
+#include "soc/frequencies.h"
+
 /* The services a message can be for. */
 enum {
     PING = 0, POWER_BLOCKS = 5, CONTROLLERS = 8, POWER_CHIP = 0x0a, FREQUENCIES = 0x0e,
@@ -120,52 +122,10 @@ static void power_chip(struct cpm *c, const uint32_t in[3], uint32_t out[3])
     out[0] = status << 24;
 }
 
-/* ---- Frequencies ---- */
-
-enum { GET_DOMAINS = 0, GET_DOMAIN = 1, GET_LEVELS = 2 };
-
-/* The names are the real ones; the frequencies are from press coverage or made up. */
-static const struct domain {
-    char name[8];
-    uint16_t mhz[6];
-} domains[] = {
-    { "cpu0", { 2650, 2200, 1800, 1400, 1000, 600 } },
-    { "cpu1", { 3380, 2800, 2200, 1700, 1200, 700 } },
-    { "cpu2", { 4110, 3400, 2700, 2000, 1400, 800 } },
-    { "gpu", { 1100, 900, 700, 500, 350, 200 } },
-    { "gmc0", { 5333, 4266, 3200, 2133, 1066, 533 } },
-    { "memss", { 1400, 1200, 1000, 800, 600, 400 } },
-};
-enum { NDOMAINS = sizeof(domains) / sizeof(domains[0]), NLEVELS = 6 };
-
-static uint32_t level(const struct domain *d, unsigned i)
-{
-    return i < NLEVELS ? d->mhz[i] | 1u << 14 | (1000 - 80 * i) << 16 : 0;  /* MHz, valid, mV */
-}
-
-static void frequencies(const uint32_t in[3], uint32_t out[3])
-{
-    unsigned request = in[0] >> 8 & 0xff, id = in[0] >> 16 & 0xff, index = in[0] >> 24;
-
-    if ((in[0] & 0xff) != 3)
-        return;
-    if (request == GET_DOMAINS)
-        out[0] = NDOMAINS;
-    if (id >= NDOMAINS)
-        return;
-    if (request == GET_DOMAIN) {
-        out[0] = NLEVELS;
-        memcpy(out + 1, domains[id].name, 8);
-    } else if (request == GET_LEVELS) {
-        out[1] = level(&domains[id], index);
-        out[2] = level(&domains[id], index + 1);
-    }
-}
-
 /* ---- Files ----
  *
  * What there is on the phone is not known, only what the drivers ask for. So whatever
- * is looked up exists from then on, holding 0; folders do not list such things.
+ * is looked up exists from then on, holding 0. Folders list only what was published.
  */
 
 enum {
@@ -197,7 +157,7 @@ static unsigned find_node(struct cpm *c, unsigned parent, const char name[16], b
     return add_node(c, parent, name);
 }
 
-static void set_file(struct cpm *c, const char *path, uint64_t value)
+unsigned cpm_file(struct cpm *c, const char *path)
 {
     unsigned node = 0;
 
@@ -209,7 +169,27 @@ static void set_file(struct cpm *c, const char *path, uint64_t value)
         node = find_node(c, node, name, true);
         path += n + (path[n] == '/');
     }
+    return node;
+}
+
+void cpm_publish(struct cpm *c, const char *path, uint64_t value)
+{
+    unsigned node = cpm_file(c, path);
+
     c->nodes[node].value = value;
+    c->nodes[node].file = true;
+    for (; node; node = c->nodes[node].parent)
+        c->nodes[node].listed = true;
+}
+
+/* The nth file or folder that a folder lists, or 0. count: how many there are up to that. */
+static unsigned listed(const struct cpm *c, unsigned parent, bool file, unsigned n, unsigned *count)
+{
+    *count = 0;
+    for (unsigned i = 1; i < c->nnodes; i++)
+        if (c->nodes[i].listed && c->nodes[i].parent == parent && c->nodes[i].file == file && (*count)++ == n)
+            return i;
+    return 0;
 }
 
 static void show_name(const struct cpm *c, unsigned node)
@@ -222,7 +202,7 @@ static void show_name(const struct cpm *c, unsigned node)
 
 static void files(struct cpm *c, const uint32_t in[3], uint32_t out[3])
 {
-    unsigned node = in[0] & 0xfffffff, command = in[0] >> 28, error = 0;
+    unsigned node = in[0] & 0xfffffff, command = in[0] >> 28, error = 0, count;
     char name[16] = { 0 };
 
     if (node >= c->nnodes) {
@@ -231,13 +211,16 @@ static void files(struct cpm *c, const uint32_t in[3], uint32_t out[3])
     }
     switch (command) {
     case FILES_VERSION:
-        out[1] = 1;                             /* 0.1 */
-        out[2] = 12;
+        out[1] = 1;                             /* 0.1; and the handles of files follow no rule */
         break;
     case FILES_ROOT:
         out[0] = 0;
         break;
     case FILES_COUNT:
+        listed(c, node, true, UINT32_MAX, &count);
+        out[1] = count;
+        listed(c, node, false, UINT32_MAX, &count);
+        out[1] |= count << 16;
         break;
     case FILES_FIND:
         memcpy(name, in + 1, 8);
@@ -253,16 +236,21 @@ static void files(struct cpm *c, const uint32_t in[3], uint32_t out[3])
         break;
     case FILES_DESCRIBE:
         memcpy(out + 1, c->nodes[node].name + (in[1] & 1 ? 8 : 0), 8);
-        out[0] = 3u << 26 | (c->nodes[node].name[8] != 0);
+        /* A file or folder that can be read and written, holding a number. */
+        out[0] = (uint32_t)c->nodes[node].file << 28 | 3u << 26 | (c->nodes[node].name[8] != 0);
         break;
     case FILES_READ:
         memcpy(out + 1, &c->nodes[node].value, 8);
         break;
     case FILES_WRITE:
         memcpy(&c->nodes[node].value, in + 1, 8);
+        if (c->written)
+            c->written(c->owner, node, c->nodes[node].value);
         break;
     case FILES_CHILD:
-        error = FILES_NOT_FOUND;
+        out[0] = listed(c, node, in[1] & 1, in[1] >> 1 & 0xffff, &count);
+        if (!out[0])
+            error = FILES_NOT_FOUND;
         break;
     default:
         error = FILES_BAD_COMMAND;
@@ -304,7 +292,7 @@ void cpm_message(void *cpm, struct mailbox *box, const uint32_t *message)
             power_chip(c, message + 1, answer + 1);
             break;
         case FREQUENCIES:
-            frequencies(message + 1, answer + 1);
+            frequencies_message(message + 1, answer + 1);
             break;
         default:
             if (c->verbose)
@@ -349,8 +337,9 @@ bool cpm_init(struct cpm *c, const struct tree *t, struct mailbox *out, bool ver
 
         snprintf(path, sizeof(path), "syspm/clients/vm1/%s", name ? name : "");
         if (name && (tree_has(t, i, "always-on") || tree_has(t, i, "rpm-always-on") || tree_has(t, i, "boot-on")))
-            set_file(c, path, 1);
+            cpm_publish(c, path, 1);
     }
+    frequencies_files(c, t);
     return true;
 }
 

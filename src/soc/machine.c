@@ -215,7 +215,7 @@ static void resume(struct cpu *c)
 /* No core has anything to do: let time pass, up to when that may change. */
 static bool idle(struct machine *m)
 {
-    uint64_t deadline = UINT64_MAX;
+    uint64_t deadline = m->alarm > m->time ? m->alarm : m->time + 1;
 
     for (unsigned i = 0; i < m->ncpus; i++) {
         uint64_t at = deadline_of(&m->cpus[i]);
@@ -256,13 +256,25 @@ static bool idle(struct machine *m)
 /* Look at the host's terminal from time to time. */
 static void tick(struct machine *m)
 {
+    uint64_t next;
+
     m->input = poll_input(m, 0);
     vnc_poll(&m->vnc);
     net_poll(&m->net);
     if (machine_time(m) - m->picture_time > PICTURE_INTERVAL)
         save_picture(m);
     uart_tick(&m->uart);
-    __atomic_store_n(&m->next_tick, machine_time(m) + TICK_INTERVAL, __ATOMIC_RELAXED);
+    m->alarm = m->extras.storage ? phone_tick(&m->phone) : UINT64_MAX;
+    next = machine_time(m) + TICK_INTERVAL;
+    __atomic_store_n(&m->next_tick, next < m->alarm ? next : m->alarm, __ATOMIC_RELAXED);
+}
+
+void machine_alarm(struct machine *m, uint64_t at)
+{
+    if (at < m->alarm)
+        m->alarm = at;
+    if (at < m->next_tick)
+        __atomic_store_n(&m->next_tick, at, __ATOMIC_RELAXED);
 }
 
 static enum step_result run_in_turns(struct machine *m)
@@ -450,7 +462,7 @@ static enum step_result run_threads(struct machine *m)
 {
     pthread_t threads[G6_NCORES];
 
-    m->next_wake = UINT64_MAX;
+    m->next_wake = m->alarm = UINT64_MAX;
     for (unsigned i = 0; i < m->ncpus; i++)
         if (pthread_create(&threads[i], NULL, run_core, &m->cpus[i])) {
             fprintf(stderr, "g6emu: cannot start a thread\n");

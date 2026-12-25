@@ -14,6 +14,7 @@ add_library(g6core STATIC
   src/mem/bus.c
   src/mem/mmu.c
   src/soc/uart.c
+  src/soc/ufs.c
   src/soc/console.c
   src/soc/disk.c
   src/soc/display.c
@@ -24,12 +25,14 @@ add_library(g6core STATIC
   src/soc/gic.c
   src/soc/gicv.c
   src/soc/psci.c
+  src/soc/frequencies.c
   src/soc/gia.c
   src/soc/mailbox.c
   src/soc/cpm.c
   src/soc/gsa.c
   src/soc/smmu.c
   src/soc/spmi.c
+  src/soc/sst.c
   src/soc/phone.c
   src/soc/machine.c
   src/soc/tensor_g6.c

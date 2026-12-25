@@ -273,6 +273,139 @@ static bool add_spmi(struct phone *p)
     return true;
 }
 
+static bool add_timer(struct phone *p)
+{
+    const struct tree *t = &p->tree;
+    int node = tree_compatible(t, -1, "google,sst");
+    uint64_t base, size;
+    struct device d;
+
+    if (!tree_registers(t, node, 0, &base, &size))
+        return true;
+    p->sst.line = interrupt(p, node, 0);
+    p->sst.rate = tree_cell(t, tree_by_phandle(t, tree_cell(t, node, "clocks", 0, 0)), "clock-frequency", 0, 38400000);
+    d = sst_device(&p->sst, p->m, base, size);
+    return add(p, &d);
+}
+
+/*
+ * Hardware that nothing is known to need, apart from drivers that give up, or wait for long,
+ * unless a register says that it is there or ready. The others keep what is written.
+ */
+static const struct ready {
+    uint64_t base;
+    uint32_t size, offset, bits;
+} ready[] = {
+    { 0x0a240000, 0x1000, 0x08, 1 },            /* USB and DisplayPort switch: acknowledged */
+    { 0x0a2b3000, 0x80, 0x28, 1 << 15 },        /* USB PHY: its memory is ready */
+    { 0x0f7d8000, 0x800, 0x04, 0x100 },         /* display link: version 1.00 */
+};
+
+struct ready_device {
+    const struct ready *what;
+    uint32_t registers[0x1000 / 4];
+};
+
+static bool ready_read(void *opaque, uint64_t offset, unsigned size, uint64_t *value)
+{
+    const struct ready_device *r = opaque;
+
+    if (size != 4)
+        return false;
+    *value = r->registers[offset / 4] | (offset == r->what->offset ? r->what->bits : 0);
+    return true;
+}
+
+static bool ready_write(void *opaque, uint64_t offset, unsigned size, uint64_t value)
+{
+    struct ready_device *r = opaque;
+
+    if (size != 4)
+        return false;
+    r->registers[offset / 4] = (uint32_t)value;
+    return true;
+}
+
+static bool add_ready(struct phone *p)
+{
+    for (unsigned i = 0; i < sizeof(ready) / sizeof(ready[0]); i++) {
+        struct ready_device *r = allocate(p, sizeof(*r));
+        struct device d = { .name = "ready", .base = ready[i].base, .size = ready[i].size, .opaque = r,
+                            .read = ready_read, .write = ready_write };
+
+        r->what = &ready[i];
+        if (!add(p, &d))
+            return false;
+    }
+    return true;
+}
+
+/* The memory of a device as it sees it, from its "iommus". */
+static struct dma dma_of(struct phone *p, int node)
+{
+    int smmu = tree_by_phandle(&p->tree, tree_cell(&p->tree, node, "iommus", 0, 0));
+
+    return (struct dma){ .bus = &p->m->bus, .smmu = smmu < 0 ? NULL : p->smmus[smmu],
+                         .stream = tree_cell(&p->tree, node, "iommus", 1, 0) };
+}
+
+static void power_written(void *phone, unsigned node, uint64_t value)
+{
+    struct phone *p = phone;
+
+    if (node == p->ufs_power)
+        ufs_power(&p->ufs, value != 0);
+}
+
+static bool add_frequencies(struct phone *p)
+{
+    struct device levels = frequencies_levels(&p->frequencies), cores = frequencies_cores(&p->frequencies), votes;
+
+    return add(p, &levels) && add(p, &cores) &&
+           (!frequencies_votes(&p->frequencies, &p->tree, &votes) || add(p, &votes));
+}
+
+static bool add_storage(struct phone *p)
+{
+    const struct tree *t = &p->tree;
+    int node = tree_compatible(t, -1, "google,ufshc"), domain;
+    uint64_t base, size;
+    char path[64];
+
+    if (node < 0)
+        return true;
+    if (!ufs_init(&p->ufs, p->m->extras.storage))
+        return false;
+    p->ufs.verbose = p->m->verbose;
+    p->ufs.dma = dma_of(p, node);
+    p->ufs.line = interrupt(p, node, 0);
+    for (unsigned i = 0; i < UFS_QUEUES; i++)
+        p->ufs.queue_line[i] = interrupt(p, node, 1 + i);
+    for (unsigned i = 0; i < UFS_PARTS; i++) {
+        struct device d;
+
+        if (!tree_registers(t, node, i, &base, &size))
+            continue;
+        d = ufs_device(&p->ufs, i, base);
+        if (!add(p, &d))
+            return false;
+    }
+    /* The second of its power domains is the one that turns it on. */
+    domain = tree_by_phandle(t, tree_cell(t, node, "power-domains", 1, 0));
+    if (domain >= 0 && tree_string(t, domain, "mbfs-node-name")) {
+        snprintf(path, sizeof(path), "syspm/clients/vm1/%s", tree_string(t, domain, "mbfs-node-name"));
+        p->ufs_power = cpm_file(&p->cpm, path);
+    }
+    p->cpm.written = power_written;
+    p->cpm.owner = p;
+    return true;
+}
+
+uint64_t phone_tick(struct phone *p)
+{
+    return p->sst.m ? sst_update(&p->sst) : UINT64_MAX;
+}
+
 bool phone_init(struct phone *p, struct machine *m, const uint8_t *tree, size_t length)
 {
     uint8_t *copy;
@@ -288,12 +421,13 @@ bool phone_init(struct phone *p, struct machine *m, const uint8_t *tree, size_t 
     p->mailboxes = allocate(p, p->tree.nnodes * sizeof(*p->mailboxes));
     p->smmus = allocate(p, p->tree.nnodes * sizeof(*p->smmus));
     return add_aggregators(p) && add_mailboxes(p) && add_power_manager(p) && add_smmus(p) &&
-           add_spmi(p);
+           add_spmi(p) && add_timer(p) && add_frequencies(p) && add_storage(p) && add_ready(p);
 }
 
 void phone_free(struct phone *p)
 {
     cpm_free(&p->cpm);
+    ufs_free(&p->ufs);
     tree_free(&p->tree);
     for (unsigned i = 0; i < p->nmemory; i++)
         free(p->memory[i]);
