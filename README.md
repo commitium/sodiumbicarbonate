@@ -1,4 +1,4 @@
-# Tensor G6 emulator
+# Sodium Bicarbonate
 
 An AArch64 emulator written from scratch in C, working towards Google's
 Tensor G6 (Pixel 11). See [plan.md](plan.md) for the milestones.
