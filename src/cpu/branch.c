@@ -96,7 +96,7 @@ enum step_result exec_branch_sys(struct cpu *cpu, uint32_t insn)
 
         if (bits(insn, 22, 21) == 1)
             cpu->x[30] = next;
-        next = target;
+        next = mmu_branch_target(cpu, target);
     } else if (insn == 0xd69f03e0) {                    /* ERET */
         return cpu->el ? cpu_eret(cpu) : STEP_UNDEF;
     } else if ((insn & 0xff000000) == 0xd4000000) {

@@ -101,9 +101,9 @@ enum step_result cpu_eret(struct cpu *cpu)
     cpu->ss = false;        /* software step is not implemented */
     if (!illegal)
         set_el(cpu, el, mode & 1);
-    cpu->pc = target;
     cpu->excl_valid = false;
     cpu_pstate_changed(cpu);
+    cpu->pc = mmu_branch_target(cpu, target);
     return STEP_OK;
 }
 
@@ -161,7 +161,8 @@ static enum step_result take_sync(struct cpu *cpu, unsigned target, unsigned ec,
     uint64_t vector = cpu->vbar[target] & ~0x7ffull;
     struct tlb_entry *e = mmu_lookup(cpu, vector, ACC_FETCH, idx_of[target]);
 
-    if (!e || !e->host) {
+    /* A vector that stage 2 does not map is for the hypervisor to handle. */
+    if (e ? !e->host : !cpu->fault.stage2) {
         char msg[128];
 
         snprintf(msg, sizeof(msg), "no handler for exception class 0x%x, syndrome 0x%x, "
@@ -176,7 +177,44 @@ static enum step_result take_sync(struct cpu *cpu, unsigned target, unsigned ec,
     return STEP_OK;
 }
 
-static enum step_result take_mem_fault(struct cpu *cpu)
+/*
+ * A hypervisor emulates devices from the syndrome alone: for loads and stores
+ * of one general-purpose register without writeback, it describes the access.
+ */
+static uint32_t access_syndrome(uint32_t insn)
+{
+    unsigned size = bits(insn, 31, 30), opc = bits(insn, 23, 22);
+    bool sign = opc >= 2, wide = opc == 2 || (opc < 2 && size == 3), ordered = false;
+
+    if ((insn & 0x3f000000) == 0x39000000 ||            /* unsigned offset */
+        (insn & 0x3f200400) == 0x38000000 ||            /* unscaled, unprivileged */
+        (insn & 0x3f200c00) == 0x38200800) {            /* register offset */
+        if (size == 3 && sign)
+            return 0;                                   /* prefetch */
+    } else if ((insn & 0x3f000000) == 0x18000000) {     /* literal */
+        if (size == 3)
+            return 0;
+        sign = size == 2;
+        wide = size != 0;
+        size = size == 1 ? 3 : 2;
+    } else if ((insn & 0x3fa00000) == 0x08800000) {     /* LDAR, STLR, LDLAR, STLLR */
+        sign = false;
+        wide = size == 3;
+        ordered = bit(insn, 15);
+    } else if ((insn & 0x3ffffc00) == 0x38bfc000) {     /* LDAPR */
+        sign = false;
+        wide = size == 3;
+        ordered = true;
+    } else if ((insn & 0x3f200c00) == 0x19000000) {     /* LDAPUR, STLUR */
+        ordered = true;
+    } else {
+        return 0;
+    }
+    return 1u << 24 | size << 22 | (uint32_t)sign << 21 | bits(insn, 4, 0) << 16 |
+           (uint32_t)wide << 15 | (uint32_t)ordered << 14;
+}
+
+static enum step_result take_mem_fault(struct cpu *cpu, uint32_t insn)
 {
     const struct mem_fault *f = &cpu->fault;
     unsigned target = sync_target(cpu, f->stage2 ? 2 : 0);
@@ -187,8 +225,11 @@ static enum step_result take_mem_fault(struct cpu *cpu)
 
     if (!f->fetch)
         iss |= (uint32_t)(f->write || f->cache_op) << 6 | (uint32_t)f->cache_op << 8;
-    if (f->stage2)
+    if (f->stage2) {
         cpu->hpfar = f->ipa >> 12 << 4;
+        if (!f->fetch && !f->s1ptw)
+            iss |= access_syndrome(insn);
+    }
     if (cpu->m->verbose && f->fsc == FSC_EXTERNAL)
         fprintf(stderr, "g6emu: core %u: %s unmapped physical memory, va 0x%llx, pc 0x%llx\n",
                 cpu->index, f->write ? "store to" : "load from",
@@ -317,14 +358,14 @@ static enum step_result step(struct cpu *cpu)
     if (!fetch(cpu, &insn)) {
         if (cpu->pc & 3)
             return take_sync(cpu, sync_target(cpu, 0), EC_PC_ALIGN, 0, cpu->pc, true, cpu->pc);
-        return take_mem_fault(cpu);
+        return take_mem_fault(cpu, 0);
     }
     res = cpu_decode_exec(cpu, insn);
     switch (res) {
     case STEP_UNDEF:
         return take_undef(cpu, insn);
     case STEP_FAULT:
-        return take_mem_fault(cpu);
+        return take_mem_fault(cpu, insn);
     case STEP_TRAP:
         return take_sync(cpu, sync_target(cpu, cpu->trap.target_el), cpu->trap.ec,
                          cpu->trap.iss, cpu->pc + (cpu->trap.after ? 4 : 0),

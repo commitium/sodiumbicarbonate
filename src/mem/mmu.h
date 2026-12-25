@@ -51,8 +51,14 @@ static inline bool mem_store(struct cpu *cpu, uint64_t va, unsigned size, const 
     return mem_store_slow(cpu, va, size, in, idx);
 }
 
-/* AT instructions: the PAR_EL1 value for this translation. */
-uint64_t mmu_address_translate(struct cpu *cpu, uint64_t va, bool write, enum mmu_idx idx,
-                               bool stage2);
+/* A branch target with its ignored tag removed, as it goes into the PC. */
+uint64_t mmu_branch_target(const struct cpu *cpu, uint64_t va);
+
+/*
+ * AT instructions: the PAR_EL1 value for a stage 1 or a two-stage translation.
+ * False if it raises an exception instead.
+ */
+bool mmu_address_translate(struct cpu *cpu, uint64_t va, bool write, enum mmu_idx idx,
+                           bool stage2, uint64_t *par);
 
 #endif

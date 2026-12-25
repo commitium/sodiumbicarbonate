@@ -35,5 +35,7 @@ target_compile_options(g6core PUBLIC -Wall -Wextra -Werror)
 add_executable(g6emu src/main.c)
 target_link_libraries(g6emu PRIVATE g6core)
 
-enable_testing()
+# A guest that loops forever must not hang the test run.
+set(DART_TESTING_TIMEOUT 120 CACHE STRING "seconds per test")
+include(CTest)
 add_subdirectory(tests)

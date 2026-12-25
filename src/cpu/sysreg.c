@@ -438,6 +438,16 @@ static enum step_result cache_op(struct cpu *cpu, uint64_t va, bool write)
     return STEP_OK;
 }
 
+/* AT: translate an address into PAR_EL1. */
+static enum step_result translate_op(struct cpu *cpu, uint64_t va, bool write,
+                                     enum mmu_idx idx, bool stage2)
+{
+    if (!mmu_address_translate(cpu, va, write, idx, stage2, &cpu->par))
+        return STEP_FAULT;
+    cpu->pc += 4;
+    return STEP_OK;
+}
+
 static enum step_result system_op(struct cpu *cpu, uint32_t insn)
 {
     unsigned key = insn >> 5 & 0xffff, rt = bits(insn, 4, 0);
@@ -478,20 +488,20 @@ static enum step_result system_op(struct cpu *cpu, uint32_t insn)
     case SR(1, 0, 7, 1, 0): case SR(1, 0, 7, 5, 0):     /* IC IALLUIS, IALLU */
     case SR(1, 0, 7, 6, 2): case SR(1, 0, 7, 10, 2): case SR(1, 0, 7, 14, 2):   /* set/way */
         break;
-    case SR(1, 0, 7, 8, 0): cpu->par = mmu_address_translate(cpu, arg, false, IDX_EL1, false); break;
-    case SR(1, 0, 7, 8, 1): cpu->par = mmu_address_translate(cpu, arg, true, IDX_EL1, false); break;
-    case SR(1, 0, 7, 8, 2): cpu->par = mmu_address_translate(cpu, arg, false, IDX_EL0, false); break;
-    case SR(1, 0, 7, 8, 3): cpu->par = mmu_address_translate(cpu, arg, true, IDX_EL0, false); break;
-    case SR(1, 0, 7, 9, 0): cpu->par = mmu_address_translate(cpu, arg, false, el1, false); break;
-    case SR(1, 0, 7, 9, 1): cpu->par = mmu_address_translate(cpu, arg, true, el1, false); break;
-    case SR(1, 4, 7, 8, 0): cpu->par = mmu_address_translate(cpu, arg, false, IDX_EL2, false); break;
-    case SR(1, 4, 7, 8, 1): cpu->par = mmu_address_translate(cpu, arg, true, IDX_EL2, false); break;
-    case SR(1, 4, 7, 8, 4): cpu->par = mmu_address_translate(cpu, arg, false, IDX_EL1, true); break;
-    case SR(1, 4, 7, 8, 5): cpu->par = mmu_address_translate(cpu, arg, true, IDX_EL1, true); break;
-    case SR(1, 4, 7, 8, 6): cpu->par = mmu_address_translate(cpu, arg, false, IDX_EL0, true); break;
-    case SR(1, 4, 7, 8, 7): cpu->par = mmu_address_translate(cpu, arg, true, IDX_EL0, true); break;
-    case SR(1, 6, 7, 8, 0): cpu->par = mmu_address_translate(cpu, arg, false, IDX_EL3, false); break;
-    case SR(1, 6, 7, 8, 1): cpu->par = mmu_address_translate(cpu, arg, true, IDX_EL3, false); break;
+    case SR(1, 0, 7, 8, 0): return translate_op(cpu, arg, false, IDX_EL1, false);
+    case SR(1, 0, 7, 8, 1): return translate_op(cpu, arg, true, IDX_EL1, false);
+    case SR(1, 0, 7, 8, 2): return translate_op(cpu, arg, false, IDX_EL0, false);
+    case SR(1, 0, 7, 8, 3): return translate_op(cpu, arg, true, IDX_EL0, false);
+    case SR(1, 0, 7, 9, 0): return translate_op(cpu, arg, false, el1, false);
+    case SR(1, 0, 7, 9, 1): return translate_op(cpu, arg, true, el1, false);
+    case SR(1, 4, 7, 8, 0): return translate_op(cpu, arg, false, IDX_EL2, false);
+    case SR(1, 4, 7, 8, 1): return translate_op(cpu, arg, true, IDX_EL2, false);
+    case SR(1, 4, 7, 8, 4): return translate_op(cpu, arg, false, IDX_EL1, true);
+    case SR(1, 4, 7, 8, 5): return translate_op(cpu, arg, true, IDX_EL1, true);
+    case SR(1, 4, 7, 8, 6): return translate_op(cpu, arg, false, IDX_EL0, true);
+    case SR(1, 4, 7, 8, 7): return translate_op(cpu, arg, true, IDX_EL0, true);
+    case SR(1, 6, 7, 8, 0): return translate_op(cpu, arg, false, IDX_EL3, false);
+    case SR(1, 6, 7, 8, 1): return translate_op(cpu, arg, true, IDX_EL3, false);
     default:
         return STEP_UNDEF;
     }

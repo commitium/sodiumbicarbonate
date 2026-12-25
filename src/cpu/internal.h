@@ -134,6 +134,7 @@ enum {
 #define HCR_TSC  (1ull << 19)
 #define HCR_TGE  (1ull << 27)
 #define HCR_HCD  (1ull << 29)
+#define HCR_FWB  (1ull << 46)
 
 /* SCR_EL3 bits. */
 #define SCR_IRQ (1ull << 1)

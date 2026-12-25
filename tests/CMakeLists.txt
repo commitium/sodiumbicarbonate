@@ -19,7 +19,7 @@ function(guest_program name source)
     COMMAND ${AARCH64_CC} -nostdlib -static -no-pie -Wl,--build-id=none,--no-warn-rwx-segments
             -march=armv8-a+crc -I${ASM_DIR} -Wa,-I${ASM_DIR}
             -T ${ASM_DIR}/link.ld -o ${name}.elf ${source}
-    DEPENDS ${source} ${ASM_DIR}/common.inc ${ASM_DIR}/link.ld
+    DEPENDS ${source} ${ASM_DIR}/common.inc ${ASM_DIR}/cases.inc ${ASM_DIR}/link.ld
     VERBATIM)
   add_custom_target(${name} ALL DEPENDS ${name}.elf)
 endfunction()
@@ -37,10 +37,14 @@ guest_program(hello ${ASM_DIR}/hello.S)
 guest_test(hello)
 set_tests_properties(hello PROPERTIES PASS_REGULAR_EXPRESSION "hello from Tensor G6")
 
-foreach(name mops)
+foreach(name mops system)
   guest_program(${name} ${ASM_DIR}/${name}.S)
   guest_test(${name})
 endforeach()
+
+guest_program(known ${ASM_DIR}/known.S)
+add_test(NAME known COMMAND sh -c
+  "$<TARGET_FILE:g6emu> known.elf | diff - ${ASM_DIR}/known.expected")
 
 if(Python3_FOUND AND QEMU_SYSTEM)
   # Every supported encoding against QEMU.
@@ -49,6 +53,13 @@ if(Python3_FOUND AND QEMU_SYSTEM)
     add_test(NAME isa${seed}_vs_qemu
       COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/isa.sh $<TARGET_FILE:g6emu>
               --count ${G6_ISA_COUNT} --seed ${seed})
+  endforeach()
+
+  # Random page tables, stage 1 only.
+  foreach(seed 1 2 3 4)
+    add_test(NAME mmu${seed}_vs_qemu
+      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/mmu.sh $<TARGET_FILE:g6emu>
+              --stage2 0 --seed ${seed})
   endforeach()
 
   set(G6_RANDOM_SEEDS 20 CACHE STRING "number of random differential tests")

@@ -9,7 +9,11 @@ struct walk {
     bool r, w, x;
     bool normal, global;
     bool clean;             /* writable, but the dirty state is not yet set */
-    uint8_t attr;
+    uint8_t attr;           /* as in MAIR_ELx */
+    uint8_t share;          /* 0 none, 2 outer, 3 inner */
+    bool probe;             /* AT instruction: do not modify the tables */
+    bool unaligned;         /* the access faults if the memory is Device */
+    bool ipa_only;          /* stop after stage 1, except for the table reads */
 };
 
 static unsigned regime_el(enum mmu_idx idx)
@@ -43,7 +47,56 @@ static uint64_t *descriptor(struct cpu *cpu, uint64_t pa)
     return bus_ram_ptr(cpu->bus, pa, 8);
 }
 
-static bool walk_stage2(struct cpu *cpu, uint64_t ipa, enum access acc, struct walk *w)
+/* Stage 2 MemAttr[3:0] in the format of MAIR_ELx, without FEAT_S2FWB. */
+static uint8_t stage2_attr(unsigned a)
+{
+    static const uint8_t nibble[] = { 0, 0x4, 0xb, 0xf };
+
+    return a < 4 ? (uint8_t)(a << 2) : (uint8_t)(nibble[a >> 2] << 4 | nibble[a & 3]);
+}
+
+/* The weaker cacheability of two inner or outer halves, with stage 1's hints. */
+static unsigned combine_nibble(unsigned s1, unsigned s2)
+{
+    if (s1 == 4 || s2 == 4)
+        return 4;
+    if (!(s1 >> 2 & 1))             /* stage 1 is Write-Through */
+        return s1;
+    return s2 >> 2 == 2 ? 8 | (s1 & 3) : s1;
+}
+
+/* Combine the memory types of both stages into w. */
+static void combine_attrs(const struct cpu *cpu, struct walk *w, uint64_t desc)
+{
+    unsigned a = desc >> 2 & 0xf, share = desc >> 8 & 3;
+    bool device = w->attr >> 4 == 0;
+
+    if (cpu->hcr & HCR_FWB) {
+        a &= 7;
+        if (a < 4)
+            w->attr = device && w->attr < a << 2 ? w->attr : (uint8_t)(a << 2);
+        else if (a == 6)            /* Write-Back whatever stage 1 says */
+            w->attr = device || w->attr == 0x44 ? 0xff : w->attr | 0x44;
+        else if (a != 7 && !device)
+            w->attr = 0x44;
+    } else {
+        uint8_t s2 = stage2_attr(a);
+
+        if (device || s2 >> 4 == 0)
+            w->attr = !device ? s2 : s2 >> 4 || w->attr < s2 ? w->attr : s2;
+        else
+            w->attr = (uint8_t)(combine_nibble(w->attr >> 4, s2 >> 4) << 4 |
+                                combine_nibble(w->attr & 0xf, s2 & 0xf));
+    }
+    w->normal = w->attr >> 4 != 0;
+    if (!w->normal || w->attr == 0x44 || w->share == 2 || share == 2)
+        w->share = 2;
+    else
+        w->share = w->share == 3 || share == 3 ? 3 : 0;
+}
+
+static bool walk_stage2(struct cpu *cpu, uint64_t ipa, enum access acc, bool user,
+                        struct walk *w)
 {
     uint64_t vtcr = cpu->vtcr, table, desc, *p;
     unsigned t0sz = vtcr & 0x3f, tg = vtcr >> 14 & 3, sl0 = vtcr >> 6 & 3;
@@ -94,19 +147,25 @@ static bool walk_stage2(struct cpu *cpu, uint64_t ipa, enum access acc, struct w
             cpu->fault.fsc = FSC_ACCESS + (unsigned)level;
             return false;
         }
-        *p |= 1ull << 10;
+        if (!w->probe)
+            *p |= 1ull << 10;
     }
     w->lg_size = shift;
     w->r = desc >> 6 & 1;
     w->w = desc >> 7 & 1;
     if (!w->w && (vtcr >> 22 & 1) && (desc >> 51 & 1) && acc == ACC_WRITE) {
-        *p |= 1ull << 7;            /* hardware dirty state */
+        if (!w->probe)
+            *p |= 1ull << 7;        /* hardware dirty state */
         w->w = true;
     }
     xn = desc >> 53 & 3;            /* XN[1:0] with FEAT_XNX */
-    w->x = cpu->el == 0 ? xn == 0 || xn == 1 : xn == 0 || xn == 3;
-    w->normal = (desc >> 2 & 0xf) > 3;
-    if (acc == ACC_WRITE ? !w->w : acc == ACC_FETCH ? !w->x || !w->r : !w->r) {
+    w->x = user ? xn == 0 || xn == 1 : xn == 0 || xn == 3;
+    combine_attrs(cpu, w, desc);
+    if (w->unaligned && !w->normal) {       /* comes before permission faults */
+        cpu->fault.fsc = FSC_ALIGNMENT;
+        return false;
+    }
+    if (acc == ACC_WRITE ? !w->w : acc == ACC_FETCH ? !w->x : !w->r) {
         cpu->fault.fsc = FSC_PERMISSION + (unsigned)level;
         return false;
     }
@@ -177,11 +236,11 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
         shift = gran + stride * (unsigned)(3 - level);
         addr = table + ((va >> shift) & ones(stride)) * 8;
         if (s2) {
-            struct walk w2 = { 0 };
+            struct walk w2 = { .probe = w->probe };
             struct mem_fault saved = cpu->fault;
 
             cpu->fault.s1ptw = true;
-            if (!walk_stage2(cpu, addr, ACC_READ, &w2))
+            if (!walk_stage2(cpu, addr, ACC_READ, false, &w2))
                 return false;
             cpu->fault = saved;
             addr = w2.pa;
@@ -226,6 +285,8 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
     w->lg_size = shift;
     w->attr = (uint8_t)(cpu->mair[el] >> (8 * (desc >> 2 & 7)));
     w->normal = w->attr >> 4 != 0;
+    /* Device and Non-cacheable memory is always outer shareable. */
+    w->share = !w->normal || w->attr == 0x44 ? 2 : desc >> 8 & 3;
     w->global = el != 1 || !(desc >> 11 & 1);
 
     ap = desc >> 6 & 3;
@@ -252,10 +313,16 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
     }
     if ((cpu->sctlr[el] & SCTLR_WXN) && w->w)
         w->x = false;
+    if (w->unaligned && !w->normal) {       /* comes before permission faults */
+        cpu->fault.fsc = FSC_ALIGNMENT;
+        return false;
+    }
     if (acc == ACC_WRITE ? !w->w : acc == ACC_FETCH ? !w->x : !w->r) {
         cpu->fault.fsc = FSC_PERMISSION + (unsigned)level;
         return false;
     }
+    if (w->probe)
+        return true;
     if (!(desc >> 10 & 1))
         *p |= 1ull << 10;
     if (w->clean && acc == ACC_WRITE) {
@@ -286,18 +353,26 @@ static bool translate(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_id
         w->r = w->w = w->x = w->global = true;
         w->normal = acc == ACC_FETCH;
         w->attr = acc == ACC_FETCH ? 0xff : 0;
+        w->share = 2;
     }
-    if (stage2_enabled(cpu, idx)) {
-        struct walk w2 = { 0 };
+    if (w->unaligned && !w->normal) {
+        cpu->fault.fsc = FSC_ALIGNMENT;
+        return false;
+    }
+    if (stage2_enabled(cpu, idx) && !w->ipa_only) {
+        struct walk w2 = { .probe = w->probe, .unaligned = w->unaligned,
+                           .attr = w->attr, .share = w->share };
 
-        if (!walk_stage2(cpu, w->pa, acc, &w2))
+        if (!walk_stage2(cpu, w->pa, acc, idx == IDX_EL0, &w2))
             return false;
         w->pa = w2.pa;
         w->r &= w2.r;
         /* Leave writes uncached until one happens, for the dirty state. */
         w->w &= w2.w;
         w->x &= w2.x;
-        w->normal &= w2.normal;
+        w->normal = w2.normal;
+        w->attr = w2.attr;
+        w->share = w2.share;
         if (w2.lg_size < w->lg_size)
             w->lg_size = w2.lg_size;
         w->global = false;
@@ -319,13 +394,15 @@ static uint64_t canonical(const struct cpu *cpu, uint64_t va, enum mmu_idx idx)
     return el == 1 ? (uint64_t)sext(va, 56) : va & ones(56);
 }
 
-struct tlb_entry *mmu_lookup(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_idx idx)
+static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
+                                enum mmu_idx idx, bool unaligned)
 {
     uint64_t page = canonical(cpu, va, idx) & ~PAGE_MASK_4K;
     struct tlb_entry *e = &cpu->tlb[idx][(va >> 12) & (TLB_SIZE - 1)];
-    struct walk w = { 0 };
+    struct walk w = { .unaligned = unaligned };
 
-    if ((acc == ACC_READ ? e->tag_r : acc == ACC_WRITE ? e->tag_w : e->tag_x) == page)
+    if ((e->normal || !unaligned) &&
+        (acc == ACC_READ ? e->tag_r : acc == ACC_WRITE ? e->tag_w : e->tag_x) == page)
         return e;
     if (!translate(cpu, va, acc, idx, &w))
         return NULL;
@@ -348,6 +425,11 @@ struct tlb_entry *mmu_lookup(struct cpu *cpu, uint64_t va, enum access acc, enum
     if (e->large)
         cpu->tlb_large[va >> 55 & 1] = true;
     return e;
+}
+
+struct tlb_entry *mmu_lookup(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_idx idx)
+{
+    return lookup(cpu, va, acc, idx, false);
 }
 
 static void drop(struct tlb_entry *e)
@@ -385,15 +467,24 @@ void mmu_flush_va(struct cpu *cpu, uint64_t va)
     cpu->fetch_va = TLB_INVALID;
 }
 
-static bool aligned_ok(struct cpu *cpu, const struct tlb_entry *e, uint64_t va, unsigned size,
-                       enum mmu_idx idx, enum access acc)
+static bool misaligned(struct cpu *cpu, uint64_t va, enum access acc)
 {
-    if (!(va & (size - 1)))
-        return true;
-    if (e->normal && !(cpu->sctlr[regime_el(idx)] & SCTLR_A))
-        return true;
     set_fault(cpu, va, FSC_ALIGNMENT, acc);
     return false;
+}
+
+/* SCTLR_ELx.A makes every unaligned access fault, before translation. */
+static bool alignment_checked(const struct cpu *cpu, uint64_t va, unsigned size,
+                              enum mmu_idx idx)
+{
+    return (va & (size - 1)) && (cpu->sctlr[regime_el(idx)] & SCTLR_A);
+}
+
+uint64_t mmu_branch_target(const struct cpu *cpu, uint64_t va)
+{
+    uint64_t top = va >> 55;
+
+    return top == 0 || top == 0x1ff ? va : canonical(cpu, va, cpu->idx);
 }
 
 static bool bus_failed(struct cpu *cpu, uint64_t va, enum access acc)
@@ -404,20 +495,23 @@ static bool bus_failed(struct cpu *cpu, uint64_t va, enum access acc)
 
 bool mem_load_slow(struct cpu *cpu, uint64_t va, unsigned size, void *out, enum mmu_idx idx)
 {
-    struct tlb_entry *e = mmu_lookup(cpu, va, ACC_READ, idx);
+    struct tlb_entry *e;
     unsigned off = va & PAGE_MASK_4K, first = 4096 - off;
     uint64_t v;
 
-    if (!e || !aligned_ok(cpu, e, va, size, idx, ACC_READ))
+    if (alignment_checked(cpu, va, size, idx))
+        return misaligned(cpu, va, ACC_READ);
+    e = lookup(cpu, va, ACC_READ, idx, (va & (size - 1)) != 0);
+    if (!e)
         return false;
     if (off + size > 4096) {
         const uint8_t *host = e->host;
 
-        if (!host)
-            return bus_failed(cpu, va, ACC_READ);
         e = mmu_lookup(cpu, va + first, ACC_READ, idx);
         if (!e)
             return false;
+        if (!host)
+            return bus_failed(cpu, va, ACC_READ);
         if (!e->host)
             return bus_failed(cpu, va + first, ACC_READ);
         memcpy(out, host + off, first);
@@ -441,19 +535,22 @@ bool mem_load_slow(struct cpu *cpu, uint64_t va, unsigned size, void *out, enum 
 bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
                     enum mmu_idx idx)
 {
-    struct tlb_entry *e = mmu_lookup(cpu, va, ACC_WRITE, idx);
+    struct tlb_entry *e;
     unsigned off = va & PAGE_MASK_4K, first = 4096 - off;
 
-    if (!e || !aligned_ok(cpu, e, va, size, idx, ACC_WRITE))
+    if (alignment_checked(cpu, va, size, idx))
+        return misaligned(cpu, va, ACC_WRITE);
+    e = lookup(cpu, va, ACC_WRITE, idx, (va & (size - 1)) != 0);
+    if (!e)
         return false;
     if (off + size > 4096) {
         uint8_t *host = e->host;
 
-        if (!host)
-            return bus_failed(cpu, va, ACC_WRITE);
         e = mmu_lookup(cpu, va + first, ACC_WRITE, idx);
         if (!e)
             return false;
+        if (!host)
+            return bus_failed(cpu, va, ACC_WRITE);
         if (!e->host)
             return bus_failed(cpu, va + first, ACC_WRITE);
         memcpy(host + off, in, first);
@@ -475,21 +572,25 @@ bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
     return true;
 }
 
-uint64_t mmu_address_translate(struct cpu *cpu, uint64_t va, bool write, enum mmu_idx idx,
-                               bool stage2)
+bool mmu_address_translate(struct cpu *cpu, uint64_t va, bool write, enum mmu_idx idx,
+                           bool stage2, uint64_t *par)
 {
-    struct walk w = { 0 };
-    uint64_t hcr = cpu->hcr;
-    bool ok;
+    struct walk w = { .probe = true, .ipa_only = !stage2 };
 
-    if (!stage2)
-        cpu->hcr &= ~HCR_VM;
-    ok = translate(cpu, va, write ? ACC_WRITE : ACC_READ, idx, &w);
-    cpu->hcr = hcr;
-    if (!ok)
-        return 1 | cpu->fault.fsc << 1 | (uint64_t)cpu->fault.s1ptw << 8 |
-               (uint64_t)cpu->fault.stage2 << 9 | 1ull << 11;
-    /* Attributes, shareability (outer for Device), NS and the address. */
-    return (uint64_t)w.attr << 56 | 1ull << 11 | (w.normal ? 3ull : 2ull) << 7 |
+    if (!translate(cpu, va, write ? ACC_WRITE : ACC_READ, idx, &w)) {
+        const struct mem_fault *f = &cpu->fault;
+
+        if (f->stage2 && f->s1ptw && cpu->el == 1) {
+            /* The hypervisor has to map the table first. */
+            cpu->fault.cache_op = true;
+            return false;
+        }
+        *par = 1 | f->fsc << 1 | (uint64_t)f->s1ptw << 8 | (uint64_t)f->stage2 << 9 |
+               1ull << 11;
+        return true;
+    }
+    /* Attributes, address, NS and shareability. */
+    *par = (uint64_t)w.attr << 56 | 1ull << 11 | 1ull << 9 | (uint64_t)w.share << 7 |
            (w.pa & ones(48) & ~PAGE_MASK_4K);
+    return true;
 }
