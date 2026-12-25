@@ -39,7 +39,7 @@ bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
                   uint64_t ram_size, unsigned start_el, const struct extras *extras)
 {
     static const struct extras none;
-    struct device devices[6];
+    struct device devices[5];
     pthread_mutexattr_t recursive;
 
     *m = (struct machine){ .board = board, .ncpus = ncpus, .start_el = start_el,
@@ -78,12 +78,11 @@ bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
     devices[2] = uart_device(&m->uart, board->uart);
     devices[3] = pci_config_device(&m->pci, board->pci);
     devices[4] = pci_window_device(&m->pci, board->pci);
-    /* Last, so that it only gets what nothing else claims. */
-    devices[5] = (struct device){
+    m->bus.fallback = (struct device){
         .name = "stub", .base = board->stub_base, .size = board->stub_size, .opaque = m,
         .read = stub_read, .write = stub_write,
     };
-    for (unsigned i = 0; i < 6; i++)
+    for (unsigned i = 0; i < 5; i++)
         if (!bus_add_device(&m->bus, &devices[i]))
             return false;
     m->psci = start_el == 3 ? PSCI_NONE
@@ -109,6 +108,7 @@ void machine_free(struct machine *m)
 {
     save_picture(m);
     vnc_free(&m->vnc);
+    phone_free(&m->phone);
     net_free(&m->net);
     display_free(&m->display);
     console_free(&m->console);

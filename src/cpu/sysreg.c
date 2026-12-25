@@ -27,8 +27,8 @@ static uint64_t id_register(const struct cpu *cpu, unsigned key)
     unsigned levels = cpu->m->start_el;
 
     switch (key) {
-    case SR(3, 0, 0, 4, 0):         /* ID_AA64PFR0: CSV3 CSV2 DIT SVE RAS GIC SIMD FP ELs */
-        return 1ull << 60 | 1ull << 56 | 1ull << 48 | 1ull << 32 | 1ull << 28 | 1ull << 24 | 1 << 20 |
+    case SR(3, 0, 0, 4, 0):         /* ID_AA64PFR0: CSV3 CSV2 DIT AMU SVE RAS GIC SIMD FP ELs */
+        return 1ull << 60 | 1ull << 56 | 1ull << 48 | 1ull << 44 | 1ull << 32 | 1ull << 28 | 1ull << 24 | 1 << 20 |
                1 << 16 | (levels >= 3) << 12 | (levels >= 2) << 8 | 1 << 4 | 1;
     case SR(3, 0, 0, 4, 1):         /* ID_AA64PFR1: SME MTE SSBS BT */
         return 2 << 24 | 3 << 8 | 2 << 4 | 1;
@@ -593,8 +593,11 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
             return sysreg_trap(cpu, insn, (unsigned)target);
     }
 
+    if (amu_is_register(key) && amu_trap(cpu, key) >= 0)
+        return sysreg_trap(cpu, insn, (unsigned)amu_trap(cpu, key));
+
     if (read) {
-        ok = pmu_is_register(key) ? pmu_read(cpu, key, &v) : read_register(cpu, key, &v);
+        ok = pmu_is_register(key) ? pmu_read(cpu, key, &v) : amu_is_register(key) ? amu_read(cpu, key, &v) : read_register(cpu, key, &v);
         if (ok)
             set_zr(cpu, rt, true, v);
     } else {
@@ -602,15 +605,25 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
         if (key == SR(3, 4, 1, 1, 1))
             pmu_update(cpu);
         ok = pmu_is_register(key) ? pmu_write(cpu, key, reg_zr(cpu, rt))
+           : amu_is_register(key) ? amu_write(cpu, key, reg_zr(cpu, rt))
                                   : write_register(cpu, key, reg_zr(cpu, rt));
     }
     if (!ok) {
+        /*
+         * Registers of Arm's own design, such as those of the cluster's performance monitor.
+         * Like the rest of a phone's unknown hardware, they read as zero.
+         */
+        bool own = key >> 14 == 3 && (key >> 7 & 15) == 15 && cpu->m->board->stub_size;
+
+        if (own && read)
+            set_zr(cpu, rt, true, 0);
         if (cpu->m->verbose)
             fprintf(stderr, "g6emu: core %u: %s of unimplemented register "
                     "S%u_%u_C%u_C%u_%u at pc 0x%llx\n", cpu->index, read ? "read" : "write",
                     key >> 14, key >> 11 & 7, key >> 7 & 15, key >> 3 & 15, key & 7,
                     (unsigned long long)cpu->pc);
-        return STEP_UNDEF;
+        if (!own)
+            return STEP_UNDEF;
     }
     cpu->pc += 4;
     return STEP_OK;

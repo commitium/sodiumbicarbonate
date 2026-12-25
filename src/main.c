@@ -29,6 +29,7 @@ static void usage(const char *argv0)
             "  -N       network card, connected through passt, which must be installed\n"
             "  -l FILE  serial ports for Android's virtual phone; its log goes to the file\n"
             "  -d FILE  be a Pixel 11, with this Tensor G6 device tree (malibu-b0.dtb)\n"
+            "  -u FILE  with -d: have the phone's own hardware, with this image of its storage\n"
             "  -c TEXT  kernel command line \n"
             "  -s N     number of cores, 1 to %d\n"
             "  -m MB    memory size\n"
@@ -95,6 +96,8 @@ static bool setup_linux(struct machine *m, const char *kernel, const char *initr
             return false;
         len = fdt_patch(m, file, len, dtb_ram, DTB_SPACE, cmdline, initrd_start, initrd_end);
         free(file);
+        if (len && m->extras.storage && !phone_init(&m->phone, m, dtb_ram, len))
+            return false;
     } else {
         len = fdt_build(m, dtb_ram, DTB_SPACE, cmdline ? cmdline : "console=ttyAMA0",
                         initrd_start, initrd_end);
@@ -119,7 +122,7 @@ int main(int argc, char **argv)
     enum step_result res;
     int opt, status;
 
-    while ((opt = getopt(argc, argv, "k:i:b:d:c:s:m:e:a:n:V:l:g:w:p:NIjrv")) != -1) {
+    while ((opt = getopt(argc, argv, "k:i:b:d:c:s:m:e:a:n:V:l:g:w:p:u:NIjrv")) != -1) {
         switch (opt) {
         case 'k': kernel = optarg; break;
         case 'i': initrd = optarg; break;
@@ -127,6 +130,7 @@ int main(int argc, char **argv)
         case 'l': extras.log = optarg; break;
         case 'p': extras.picture = optarg; break;
         case 'w': extras.vnc_port = (unsigned)strtoul(optarg, NULL, 0); break;
+        case 'u': extras.storage = optarg; break;
         case 'I': interpret = true; break;
         case 'N': extras.net = true; break;
         case 'g':
@@ -154,7 +158,7 @@ int main(int argc, char **argv)
         ram = board->ram_size;
     if (!raw_addr)
         raw_addr = board->ram_base + 0x200000;
-    if (optind + (kernel ? 0 : 1) != argc || (dtb && !kernel) || cores < 1 || cores > G6_NCORES ||
+    if (optind + (kernel ? 0 : 1) != argc || (dtb && !kernel) || (extras.storage && !dtb) || cores < 1 || cores > G6_NCORES ||
         start_el < 1 || start_el > 3 || ((extras.vnc_port || extras.picture) && !extras.width) ||
         extras.vnc_port > 65535 || ram < 16 << 20 ||
         max_vl < 16 || max_vl > MAX_VL) {

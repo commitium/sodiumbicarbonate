@@ -14,7 +14,7 @@ enum {
     SMCCC_VERSION = 0x80000000, PSCI_VERSION = 0x84000000, CPU_SUSPEND_32 = 0x84000001,
     CPU_OFF = 0x84000002, CPU_ON_32 = 0x84000003, AFFINITY_INFO_32 = 0x84000004,
     MIGRATE_INFO_TYPE = 0x84000006, SYSTEM_OFF = 0x84000008, SYSTEM_RESET = 0x84000009,
-    PSCI_FEATURES = 0x8400000a, SME_SYNC = 0x81000010,
+    PSCI_FEATURES = 0x8400000a, SET_SUSPEND_MODE = 0x8400000f, SME_SYNC = 0x81000010,
     TRNG_VERSION = 0x84000050, TRNG_FEATURES = 0x84000051, TRNG_GET_UUID = 0x84000052,
     TRNG_RND_32 = 0x84000053,
 };
@@ -126,6 +126,14 @@ static enum step_result firmware_call(struct cpu *cpu)
         result = !target ? PSCI_INVALID_PARAMETERS : !target->online;
         break;
     }
+    case SET_SUSPEND_MODE:
+        /*
+         * Who decides when a whole cluster sleeps: this, or the last core to go to sleep.
+         * Clusters have no power of their own here, so there is nothing to do.
+         */
+        if (m->board->firmware_smc)
+            result = (uint32_t)cpu->x[1] <= 1 ? PSCI_SUCCESS : PSCI_INVALID_PARAMETERS;
+        break;
     case MIGRATE_INFO_TYPE:
         result = 2;                     /* no trusted OS that needs migrating */
         break;
@@ -166,7 +174,11 @@ static enum step_result firmware_call(struct cpu *cpu)
     case PSCI_FEATURES:
         switch ((uint32_t)cpu->x[1]) {
         case CPU_SUSPEND_32: case CPU_SUSPEND_32 | CALL_64:
-            result = m->board->firmware_smc ? 2 : 0;    /* extended power states */
+            result = m->board->firmware_smc ? 3 : 0;    /* extended power states; SET_SUSPEND_MODE */
+            break;
+        case SET_SUSPEND_MODE:
+            if (m->board->firmware_smc)
+                result = PSCI_SUCCESS;
             break;
         case PSCI_VERSION: case CPU_ON_32: case CPU_ON_32 | CALL_64: case CPU_OFF:
         case AFFINITY_INFO_32:
@@ -175,6 +187,9 @@ static enum step_result firmware_call(struct cpu *cpu)
             result = PSCI_SUCCESS;
         }
         break;
+    default:
+        if (m->extras.storage && phone_call(&m->phone, function, cpu->x))
+            return STEP_OK;
     }
     cpu->x[0] = (uint64_t)result;
     return STEP_OK;

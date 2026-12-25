@@ -193,6 +193,7 @@ struct cpu {
 
     uint64_t ticks;         /* instructions run, for the performance monitors */
     struct pmu pmu;
+    uint32_t amcr, amuserenr;   /* activity monitors */
 
     uint64_t gcr, rgsr, tfsr[4];        /* MTE; tfsr[0] is TFSRE0_EL1 */
     bool tag_unchecked;     /* accesses of the current instruction are not tag checked */

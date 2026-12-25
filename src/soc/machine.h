@@ -10,6 +10,7 @@
 #include "soc/gic.h"
 #include "soc/input.h"
 #include "soc/net.h"
+#include "soc/phone.h"
 #include "soc/tensor_g6.h"
 #include "soc/uart.h"
 #include "soc/vnc.h"
@@ -28,6 +29,7 @@ struct extras {
     unsigned vnc_port;          /* where to show it; 0 for nowhere */
     bool net;                   /* a network card */
     const char *picture;        /* a file for a copy of the screen, or NULL */
+    const char *storage;        /* be a whole phone, with this image of its storage; or NULL */
 };
 
 struct machine {
@@ -43,6 +45,7 @@ struct machine {
     struct input touch, keyboard;
     struct vnc vnc;
     struct net net;
+    struct phone phone;         /* if extras.storage */
     uint64_t picture_changes, picture_time;     /* when it was last written */
     struct cpu *cpus;
     unsigned ncpus;

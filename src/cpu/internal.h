@@ -193,6 +193,11 @@ enum step_result cpu_eret(struct cpu *cpu, uint64_t target);
 enum step_result exec_system(struct cpu *cpu, uint32_t insn);
 
 /* pmu.c: the performance monitors. */
+bool amu_is_register(unsigned key);
+int amu_trap(const struct cpu *cpu, unsigned key);
+bool amu_read(const struct cpu *cpu, unsigned key, uint64_t *v);
+bool amu_write(struct cpu *cpu, unsigned key, uint64_t v);
+
 void pmu_reset(struct cpu *cpu);
 bool pmu_is_register(unsigned key);
 int pmu_trap(const struct cpu *cpu, unsigned key, bool read);

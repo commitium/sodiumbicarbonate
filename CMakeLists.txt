@@ -10,6 +10,7 @@ endif()
 add_library(g6core STATIC
   src/loader.c
   src/fdt.c
+  src/tree.c
   src/mem/bus.c
   src/mem/mmu.c
   src/soc/uart.c
@@ -23,6 +24,13 @@ add_library(g6core STATIC
   src/soc/gic.c
   src/soc/gicv.c
   src/soc/psci.c
+  src/soc/gia.c
+  src/soc/mailbox.c
+  src/soc/cpm.c
+  src/soc/gsa.c
+  src/soc/smmu.c
+  src/soc/spmi.c
+  src/soc/phone.c
   src/soc/machine.c
   src/soc/tensor_g6.c
   src/cpu/cpu.c
@@ -32,6 +40,7 @@ add_library(g6core STATIC
   src/cpu/branch.c
   src/cpu/pauth.c
   src/cpu/pmu.c
+  src/cpu/amu.c
   src/cpu/mte.c
   src/cpu/sysreg.c
   src/cpu/ldst.c

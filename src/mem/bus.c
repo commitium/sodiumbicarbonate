@@ -26,9 +26,17 @@ void bus_free(struct bus *bus)
 
 bool bus_add_device(struct bus *bus, const struct device *dev)
 {
-    if (bus->ndevices == BUS_MAX_DEVICES)
+    unsigned at = 0;
+
+    while (at < bus->ndevices && bus->devices[at].base < dev->base)
+        at++;
+    if (bus->ndevices == BUS_MAX_DEVICES ||
+        (at && dev->base - bus->devices[at - 1].base < bus->devices[at - 1].size) ||
+        (at < bus->ndevices && bus->devices[at].base - dev->base < dev->size))
         return false;
-    bus->devices[bus->ndevices++] = *dev;
+    memmove(bus->devices + at + 1, bus->devices + at, (bus->ndevices - at) * sizeof(*dev));
+    bus->devices[at] = *dev;
+    bus->ndevices++;
     return true;
 }
 
@@ -43,14 +51,21 @@ void *bus_ram_ptr(struct bus *bus, uint64_t addr, uint64_t len)
 
 static struct device *find_device(struct bus *bus, uint64_t addr, unsigned size)
 {
-    for (unsigned i = 0; i < bus->ndevices; i++) {
-        struct device *d = &bus->devices[i];
+    unsigned low = 0, high = bus->ndevices;
+    struct device *d;
 
-        if (addr >= d->base && addr - d->base < d->size &&
-            size <= d->size - (addr - d->base))
-            return d;
+    while (low < high) {
+        unsigned middle = (low + high) / 2;
+
+        if (bus->devices[middle].base <= addr)
+            low = middle + 1;
+        else
+            high = middle;
     }
-    return NULL;
+    d = low ? &bus->devices[low - 1] : &bus->fallback;
+    if (addr - d->base >= d->size)
+        d = &bus->fallback;
+    return addr >= d->base && addr - d->base < d->size && size <= d->size - (addr - d->base) ? d : NULL;
 }
 
 bool bus_read(struct bus *bus, uint64_t addr, unsigned size, uint64_t *value)

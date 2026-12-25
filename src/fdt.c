@@ -359,6 +359,8 @@ size_t fdt_patch(const struct machine *m, const uint8_t *in, size_t len, uint8_t
             begin(&b, name);
             p += (n + 4) & ~(size_t)3;
             w = ++depth == 2 ? identify(name) : ELSEWHERE;
+            if (w == CONSOLE && m->extras.storage)
+                w = ELSEWHERE;          /* everything the console needs is there */
             if (w == MEMORY) {
                 CELLS(&b, "reg", HI(m->bus.ram_base), LO(m->bus.ram_base),
                       HI(m->bus.ram_size), LO(m->bus.ram_size));
