@@ -85,6 +85,11 @@ foreach(seed 1 2 3 4)
   guest_test(mte${seed})
 endforeach()
 
+foreach(seed 1 2 3 4)
+  guest_c_program(sve${seed} sve_fuzz.c -DSEED=${seed})
+  guest_test(sve${seed})
+endforeach()
+
 guest_c_program(pauth pauth.c)
 guest_test(pauth)
 guest_c_program(multicore multicore.c)

@@ -3,127 +3,13 @@
 
 #include "cpu/internal.h"
 #include "cpu/simd.h"
-
-typedef __int128 s128;
-typedef unsigned __int128 u128;
-
-/* Element access; es is log2 of the element size in bytes. */
-static uint64_t el(const union vreg *v, unsigned es, unsigned i)
-{
-    switch (es) {
-    case 0: return v->b[i];
-    case 1: return v->h[i];
-    case 2: return v->s[i];
-    default: return v->d[i];
-    }
-}
-
-static int64_t sel(const union vreg *v, unsigned es, unsigned i)
-{
-    return sext(el(v, es, i), 8u << es);
-}
-
-/* Element as a mathematical integer. */
-static s128 iel(const union vreg *v, unsigned es, unsigned i, bool uns)
-{
-    return uns ? (s128)el(v, es, i) : (s128)sel(v, es, i);
-}
-
-static void put(union vreg *v, unsigned es, unsigned i, uint64_t x)
-{
-    switch (es) {
-    case 0: v->b[i] = (uint8_t)x; break;
-    case 1: v->h[i] = (uint16_t)x; break;
-    case 2: v->s[i] = (uint32_t)x; break;
-    default: v->d[i] = x;
-    }
-}
+#include "cpu/velem.h"
 
 static enum step_result done(struct cpu *cpu, unsigned rd, const union vreg *r)
 {
     cpu->vr[rd] = *r;
     cpu->pc += 4;
     return STEP_OK;
-}
-
-static uint64_t saturate(struct cpu *cpu, s128 v, unsigned width, bool uns)
-{
-    s128 max = uns ? ((s128)1 << width) - 1 : ((s128)1 << (width - 1)) - 1;
-    s128 min = uns ? 0 : -((s128)1 << (width - 1));
-
-    if (v > max || v < min) {
-        cpu->fp.flags |= FPSR_QC;
-        v = v > max ? max : min;
-    }
-    return (uint64_t)v & ones(width);
-}
-
-static enum fp_format fmt_of(unsigned es)
-{
-    return es == 1 ? FP_HALF : es == 2 ? FP_SINGLE : FP_DOUBLE;
-}
-
-static uint64_t fneg(enum fp_format f, uint64_t v)
-{
-    return v ^ 1ull << (fp_width(f) - 1);
-}
-
-static uint64_t fabs_bits(enum fp_format f, uint64_t v)
-{
-    return v & ~(1ull << (fp_width(f) - 1));
-}
-
-/* SSHL and friends: shift by a signed amount, left when positive. */
-static uint64_t shift_var(struct cpu *cpu, s128 a, int sh, unsigned width, bool uns,
-                          bool round, bool sat)
-{
-    s128 v;
-
-    if (sh >= 0) {
-        if (sh >= (int)width) {
-            if (!sat || !a)
-                return 0;
-            v = a > 0 ? ((s128)1 << 100) : -((s128)1 << 100);
-        } else {
-            v = a * ((s128)1 << sh);
-        }
-        return sat ? saturate(cpu, v, width, uns) : (uint64_t)v & ones(width);
-    }
-    sh = -sh > 65 ? 65 : -sh;
-    if (round)
-        a += (s128)1 << (sh - 1);
-    v = a >> sh;
-    return sat ? saturate(cpu, v, width, uns) : (uint64_t)v & ones(width);
-}
-
-static uint64_t poly_mul(uint64_t a, uint64_t b, uint64_t *hi)
-{
-    u128 r = 0;
-
-    for (int i = 0; i < 64; i++)
-        if (b >> i & 1)
-            r ^= (u128)a << i;
-    if (hi)
-        *hi = (uint64_t)(r >> 64);
-    return (uint64_t)r;
-}
-
-static uint64_t sqdmulh(struct cpu *cpu, int64_t a, int64_t b, unsigned width, bool round)
-{
-    s128 v = (s128)a * b * 2;
-
-    if (round)
-        v += (s128)1 << (width - 1);
-    return saturate(cpu, v >> width, width, false);
-}
-
-static uint64_t sqrdmlah(struct cpu *cpu, int64_t acc, int64_t a, int64_t b, unsigned width,
-                         bool sub)
-{
-    s128 p = (s128)a * b * 2;
-    s128 v = (s128)acc * ((s128)1 << width) + (sub ? -p : p) + ((s128)1 << (width - 1));
-
-    return saturate(cpu, v >> width, width, false);
 }
 
 /* One lane of an integer three-same operation. False if unallocated. */
@@ -166,23 +52,6 @@ static bool int3(struct cpu *cpu, bool u, unsigned op, unsigned es, uint64_t *d,
     }
     *d &= mask;
     return true;
-}
-
-static uint64_t cmp_mask(bool r)
-{
-    return r ? ~0ull : 0;
-}
-
-static bool fcmp_ge(enum fp_format f, uint64_t a, uint64_t b, struct fp_state *st)
-{
-    enum fp_order o = fp_compare(f, a, b, true, st);
-
-    return o == FP_GT || o == FP_EQ;
-}
-
-static bool fcmp_gt(enum fp_format f, uint64_t a, uint64_t b, struct fp_state *st)
-{
-    return fp_compare(f, a, b, true, st) == FP_GT;
 }
 
 /*
@@ -487,17 +356,6 @@ static bool fp2(struct cpu *cpu, bool u, bool hi, unsigned op, unsigned es, uint
     default: return false;
     }
     return true;
-}
-
-static uint64_t fcvtxn(struct cpu *cpu, uint64_t a)
-{
-    enum fp_round rm = cpu->fp.rm;
-    uint64_t r;
-
-    cpu->fp.rm = RM_ODD;
-    r = fp_convert(FP_SINGLE, FP_DOUBLE, a, &cpu->fp);
-    cpu->fp.rm = rm;
-    return r;
 }
 
 /* One lane of an integer two-register operation that keeps the element size. */
@@ -980,21 +838,6 @@ static uint32_t bfdot(uint32_t acc, const uint16_t *a, const uint16_t *b)
     uint64_t q = fp_mul(FP_SINGLE, (uint64_t)a[1] << 16, (uint64_t)b[1] << 16, &st);
 
     return (uint32_t)fp_add(FP_SINGLE, acc, fp_add(FP_SINGLE, p, q, &st), &st);
-}
-
-/* FCMLA on one complex pair. rot is in units of 90 degrees. */
-static void fcmla(struct cpu *cpu, enum fp_format f, unsigned rot, uint64_t *re, uint64_t *im,
-                  uint64_t nr, uint64_t ni, uint64_t mr, uint64_t mi)
-{
-    uint64_t a = rot & 1 ? ni : nr;
-    uint64_t b1 = rot & 1 ? mi : mr, b2 = rot & 1 ? mr : mi;
-
-    if (rot == 1 || rot == 2)
-        b1 = fneg(f, b1);
-    if (rot >= 2)
-        b2 = fneg(f, b2);
-    *re = fp_muladd(f, *re, a, b1, &cpu->fp);
-    *im = fp_muladd(f, *im, a, b2, &cpu->fp);
 }
 
 static enum step_result bfmlal(struct cpu *cpu, uint32_t insn, unsigned rm, int index)

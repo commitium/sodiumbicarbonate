@@ -111,7 +111,7 @@ static inline enum step_result trap(struct cpu *cpu, unsigned ec, uint32_t iss)
 
 enum {
     EC_UNKNOWN = 0x00, EC_WFX = 0x01, EC_FP = 0x07, EC_PAUTH = 0x09, EC_BTI = 0x0d, EC_ILLEGAL = 0x0e, EC_SVC = 0x15,
-    EC_HVC = 0x16, EC_SMC = 0x17, EC_SYSREG = 0x18, EC_IABT_LOWER = 0x20, EC_IABT = 0x21,
+    EC_HVC = 0x16, EC_SMC = 0x17, EC_SYSREG = 0x18, EC_SVE = 0x19, EC_IABT_LOWER = 0x20, EC_IABT = 0x21,
     EC_PC_ALIGN = 0x22, EC_DABT_LOWER = 0x24, EC_DABT = 0x25, EC_SP_ALIGN = 0x26,
     EC_PACFAIL = 0x1c, EC_MOPS = 0x27, EC_SERROR = 0x2f, EC_BRK = 0x3c,
 };
@@ -192,17 +192,24 @@ enum step_result exec_mops(struct cpu *cpu, uint32_t insn);
 /* ldst.c: traps a misaligned SP used as a base register. False if trapped. */
 bool check_sp(struct cpu *cpu, unsigned rn);
 
+/* dp_imm.c: the immediates of logical instructions and bitfield moves. */
+bool decode_bit_masks(unsigned immn, unsigned imms, unsigned immr, bool logical_imm,
+                      unsigned datasize, uint64_t *wmask, uint64_t *tmask);
+
 /* Instruction groups. Each advances pc itself when it returns STEP_OK. */
 enum step_result exec_dp_imm(struct cpu *cpu, uint32_t insn);
 enum step_result exec_dp_reg(struct cpu *cpu, uint32_t insn);
 enum step_result exec_branch_sys(struct cpu *cpu, uint32_t insn);
 enum step_result exec_ldst(struct cpu *cpu, uint32_t insn);
+enum step_result exec_sve(struct cpu *cpu, uint32_t insn);
 
 /*
  * CPACR_EL1, CPTR_EL2 and CPTR_EL3 can trap FP and SIMD: false, with the trap
  * filled in, if they do.
  */
 bool fp_enabled(struct cpu *cpu);
+/* The same for SVE instructions, or only for access to its control registers. */
+bool sve_enabled(struct cpu *cpu, bool registers_only);
 
 /* Memory tagging. Are allocation tags accessible at this level? */
 bool mte_enabled(const struct cpu *cpu, unsigned el);

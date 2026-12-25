@@ -68,6 +68,10 @@ uint32_t fp_to_int_js(uint64_t a, bool *z, struct fp_state *st);
 uint64_t fp_recpe(enum fp_format f, uint64_t a, struct fp_state *st);
 uint64_t fp_rsqrte(enum fp_format f, uint64_t a, struct fp_state *st);
 uint64_t fp_recpx(enum fp_format f, uint64_t a, struct fp_state *st);
+/* a * 2^n */
+uint64_t fp_scale(enum fp_format f, uint64_t a, int64_t n, struct fp_state *st);
+/* The exponent as a signed integer of the same width. */
+uint64_t fp_logb(enum fp_format f, uint64_t a, struct fp_state *st);
 uint32_t fp_urecpe(uint32_t a);
 uint32_t fp_ursqrte(uint32_t a);
 

@@ -25,6 +25,37 @@
     sub     sp, sp, #8
     ldar    x2, [sp]
 
+    /* ZCR_EL1 does not depend on CPACR_EL1.FPEN. */
+    case    EL1H, 0, 3 << 16
+    mrs     x2, s3_0_c1_c2_0
+    svc     #0
+    case    EL1H, 0, 1 << 20
+    mrs     x2, s3_0_c1_c2_0
+    svc     #0
+
+    /* A load that suppresses faults does not read Device memory (the MMU is off). */
+    .macro  suppressed insn:vararg
+    case    EL1H, 0, 3 << 20 | 3 << 16
+    mov     x2, #-1
+    str     x2, [x0]
+    str     x2, [x0, #8]
+    setffr
+    ptrue   p0.b
+    \insn
+    mov     x2, v0.d[0]
+    mov     x3, v0.d[1]
+    rdffr   p1.b
+    cntp    x4, p0, p1.b
+    and     x2, x2, #0xff
+    and     x3, x3, #0xff
+    orr     x2, x2, x3, lsl #8
+    orr     x2, x2, x4, lsl #16
+    msr     far_el1, x2             /* bytes from both elements, then FFR's length */
+    svc     #0
+    .endm
+    suppressed ldnf1d {z0.d}, p0/z, [x0]
+    suppressed ldff1d {z0.d}, p0/z, [x0]
+
     /* Returning to AArch32 is illegal. */
     case    EL1H
     mov     x2, #0x3d0

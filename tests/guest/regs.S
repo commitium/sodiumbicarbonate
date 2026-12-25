@@ -2,7 +2,7 @@
  * A Linux program: 14 processes fill their registers with patterns, spin long
  * enough to be switched out often, and check that nothing changed.
  */
-    .arch   armv8.2-a
+    .arch   armv8.2-a+sve
     .equ    SPIN, 0x400000
 
     .macro  each_x action
@@ -61,6 +61,19 @@ child:
     dup     v\n\().2d, x1
     .endm
     each_v  fill_v
+    .macro  fill_p n
+    add     x1, x27, #\n
+    and     x1, x1, #15
+    whilelo p\n\().b, xzr, x1
+    .endm
+    .macro  each_p action
+    .irp    n, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    \action \n
+    .endr
+    .endm
+    ptrue   p0.b, vl8
+    wrffr   p0.b
+    each_p  fill_p
     mov     w1, #9
     msr     fpsr, x1
     mov     w1, #0x400000
@@ -91,6 +104,19 @@ child:
     b.ne    bad
     .endm
     each_v  check_v
+    ptrue   p0.b
+    .macro  check_p n
+    add     x1, x27, #\n
+    and     x1, x1, #15
+    cntp    x2, p0, p\n\().b
+    cmp     x1, x2
+    b.ne    bad
+    .endm
+    each_p  check_p
+    rdffr   p1.b
+    cntp    x2, p0, p1.b
+    cmp     x2, #8
+    b.ne    bad
     mrs     x1, fpsr
     cmp     x1, #9
     b.ne    bad

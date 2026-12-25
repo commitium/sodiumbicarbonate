@@ -136,6 +136,8 @@ static uint64_t round_ex(enum fp_format f, bool sign, int exp, uint64_t sig, boo
             sig >>= shift;
         }
         biased = 1;
+    } else if (biased > emax + 1) {     /* too large in any case; keep the shift below in range */
+        biased = emax + 1;
     }
     keep = sig >> (63 - fbits);
     rem = sig << (fbits + 1) | sticky;
@@ -814,6 +816,34 @@ uint64_t fp_recpx(enum fp_format f, uint64_t a, struct fp_state *st)
         return process_nan(f, a, n.cls, st);
     e = e ? ~e & emask : emask - 1;
     return zero(f, n.sign) | e << fbits;
+}
+
+uint64_t fp_scale(enum fp_format f, uint64_t a, int64_t n, struct fp_state *st)
+{
+    struct num v = unpack(f, a, st);
+
+    if (is_nan(v))
+        return process_nan(f, a, v.cls, st);
+    if (v.cls == ZERO)
+        return zero(f, v.sign);
+    if (v.cls == INF)
+        return inf(f, v.sign);
+    n = n > 8192 ? 8192 : n < -8192 ? -8192 : n;
+    return round_pack(f, v.sign, v.exp + (int)n, v.sig, false, st);
+}
+
+uint64_t fp_logb(enum fp_format f, uint64_t a, struct fp_state *st)
+{
+    struct num v = unpack(f, a, st);
+    uint64_t mask = sign_bit(f) | (sign_bit(f) - 1);
+
+    if (v.cls == INF)
+        return sign_bit(f) - 1;
+    if (v.cls != NUM) {
+        st->flags |= FPSR_IOC;
+        return sign_bit(f);
+    }
+    return (uint64_t)(int64_t)v.exp & mask;
 }
 
 uint32_t fp_urecpe(uint32_t a)

@@ -2,7 +2,7 @@
 #include "cpu/internal.h"
 
 /* The ARM ARM's DecodeBitMasks(). */
-static bool decode_bit_masks(unsigned immn, unsigned imms, unsigned immr,
+bool decode_bit_masks(unsigned immn, unsigned imms, unsigned immr,
                              bool logical_imm, unsigned datasize,
                              uint64_t *wmask, uint64_t *tmask)
 {

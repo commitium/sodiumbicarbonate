@@ -6,7 +6,7 @@
  * below. ELRs are relative to the case.
  */
     .include "common.inc"
-    .arch   armv8.8-a
+    .arch   armv8.8-a+sve2
 
     .equ    SPSR_MASK, 0xf1f003cf
     .equ    EL0, 0x3c0
@@ -115,7 +115,7 @@ next_case:
     .endif
     ldr     x0, =0x30d00800 | 1 << 9 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 18 | 1 << 26
     msr     sctlr_el1, x0
-    mov     x0, #3 << 20
+    mov     x0, #3 << 20 | 3 << 16
     msr     cpacr_el1, x0
     mov     x0, #0x303
     msr     cntkctl_el1, x0
@@ -352,6 +352,27 @@ top_vectors:
     case    \spsr, 0, 0x33ff | 1 << 10
     msr     fpcr, xzr
     svc     #0
+    .irp    cptr, 0x32ff, 0x33ff, 0x36ff, 0x37ff       /* TZ and TFP */
+    case    \spsr, 0, \cptr
+    ptrue   p0.b
+    svc     #0
+    .if     !(\cptr & 1 << 10)      /* QEMU looks at TFP too */
+    case    \spsr, 0, \cptr
+    mrs     x2, s3_0_c1_c2_0
+    svc     #0
+    .endif
+    .if     TOP == 3
+    case    \spsr, 0, \cptr, cptr3=1 << 8
+    ptrue   p0.b
+    svc     #0
+    case    \spsr, 0, \cptr, cptr3=1 << 8 | 1 << 10
+    ptrue   p0.b
+    svc     #0
+    case    \spsr, 0, \cptr, cptr3=1 << 8
+    mrs     x2, s3_4_c1_c2_0
+    svc     #0
+    .endif
+    .endr
     case    \spsr, 0, 0x33ff | 1 << 31
     mrs     x2, cpacr_el1
     svc     #0

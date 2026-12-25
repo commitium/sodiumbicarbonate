@@ -18,6 +18,8 @@ static const char *const features[] = {
     "FEAT_FlagM2", "FEAT_FRINTTS", "FEAT_SB", "FEAT_BF16", "FEAT_I8MM", "FEAT_DGH",
     "FEAT_XS", "FEAT_WFxT", "FEAT_HBC", "FEAT_MOPS", "FEAT_RAS", "FEAT_RPRFM",
     "FEAT_PAuth", "FEAT_BTI", "FEAT_MTE", "FEAT_MTE2",
+    "FEAT_SVE", "FEAT_SVE2", "FEAT_SVE_AES", "FEAT_SVE_PMULL128", "FEAT_SVE_BitPerm",
+    "FEAT_SVE_SHA3",
 };
 
 static bool have(const char *name, size_t len)

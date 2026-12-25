@@ -31,6 +31,11 @@ add_library(g6core STATIC
   src/cpu/fp.c
   src/cpu/fpscalar.c
   src/cpu/simd.c
+  src/cpu/sve.c
+  src/cpu/sve_fp.c
+  src/cpu/sve_mem.c
+  src/cpu/sve_perm.c
+  src/cpu/sve_pred.c
   src/cpu/crypto.c)
 target_include_directories(g6core PUBLIC src)
 target_compile_options(g6core PUBLIC -Wall -Wextra -Werror)

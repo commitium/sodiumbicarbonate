@@ -352,8 +352,10 @@ enum step_result cpu_decode_exec(struct cpu *cpu, uint32_t insn)
             return exec_fp_scalar(cpu, insn);
         res = exec_simd(cpu, insn);
         return res == STEP_UNDEF ? exec_crypto(cpu, insn) : res;
+    case 0x2:
+        return exec_sve(cpu, insn);
     default:
-        return STEP_UNDEF;  /* reserved, SME, SVE */
+        return STEP_UNDEF;                  /* reserved, SME */
     }
 }
 

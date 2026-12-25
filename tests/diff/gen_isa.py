@@ -124,6 +124,53 @@ class Memory:
             return insn, [(rn, base), (rs, r.randrange(256))]
         return insn, [(rn, base)]
 
+    def sve(self, insn, name):
+        """The same for SVE, where addresses can be in vectors."""
+        r = self.r
+        rn, rm = bits(insn, 9, 5), bits(insn, 20, 16)
+        op, form = name.split("_", 1)
+        if op.startswith("prf"):
+            return insn, []
+        if op in ("ldr", "str"):
+            imm = bits(insn, 21, 16) << 3 | bits(insn, 12, 10)
+            imm -= (imm & 256) * 2
+            return insn, [(rn, ("ptr", SCRATCH_MID - imm * (16 if form[0] == "z" else 2) & ~15))]
+        size = 1 << "bhwd".index(op[-1])
+        align = r.choice([size, size, 1, 16])
+        base = ("ptr", SCRATCH_MID + (r.randrange(-4, 4) * align if rn != 31 else 0))
+        if form.startswith("z_p_bi"):
+            if re.match("ld1r[^q]", op):
+                return insn, [(rn, ("ptr", base[1] - (bits(insn, 21, 16) << "bhwd".index(op[-1]))))]
+            regs = int(op[2]) if op[2] in "234" else 1
+            imm = (bits(insn, 19, 16) ^ 8) - 8
+            base = ("ptr", base[1] - imm * 8 * regs)
+            return insn, [(rn, base)]
+        if form.startswith("z_p_br"):
+            if rm == rn:
+                return None
+            return insn, [(rn, base), (rm, r.randrange(-8, 8) & 2**64 - 1)]
+        if form.startswith("z_p_bz"):
+            top = [32, 256 // size][form.endswith("_scaled")]
+            if "x32" not in form:
+                return insn, [(rn, base)] + [
+                    (32 + 2 * rm + i, r.randrange(-top, top) & 2**64 - 1) for i in range(2)]
+            low = -top if insn >> (14 if op[0] == "s" else 22) & 1 else 0
+            words = [r.randrange(low, top) & 2**32 - 1 for _ in range(4)]
+            if "_d_" in form:
+                words[1], words[3] = r.getrandbits(32), r.getrandbits(32)
+            return insn, [(rn, base)] + [
+                (32 + 2 * rm + i, words[2 * i] | words[2 * i + 1] << 32) for i in range(2)]
+        # vector bases: z_p_ai_{s,d}, z_p_ar_{s_x32,d_64}_unscaled
+        at = [SCRATCH_MID + r.randrange(-16, 16) * align for _ in range(4)]
+        if form[7] == "s":
+            regs = [(32 + 2 * rn + i, ("words", at[2 * i], at[2 * i + 1])) for i in range(2)]
+        else:
+            regs = [(32 + 2 * rn + i, ("ptr", at[i])) for i in range(2)]
+        if form.startswith("z_p_ar") and rm != 31:
+            regs.append((rm, r.randrange(-64, 64) & 2**64 - 1 if form[7] == "d" else
+                         r.randrange(64)))
+        return insn, regs
+
     def mops(self, insn, rd, rn, rs):
         """Each stage is run on its own with a state it can accept."""
         r = self.r
@@ -176,6 +223,18 @@ def interesting(r):
     return r.getrandbits(64)
 
 
+def predicate(r):
+    """A bit for each byte of a vector; often all elements of some size."""
+    p = r.choice([0xffff, 0x5555, 0x1111, 0x0101, r.getrandbits(16), r.getrandbits(16),
+                  r.getrandbits(16) & r.getrandbits(16) & r.getrandbits(16)])
+    return p if r.randrange(3) else p & 0xffff >> r.randrange(16)
+
+
+def contiguous(name):
+    """Is this an SVE load or store with a scalar base and no vector of offsets?"""
+    return bool(re.match("(ld|st)[^_]*_z_p_b[ir]", name))
+
+
 def fpcr(r):
     if r.random() < 0.3:
         return 0
@@ -203,6 +262,7 @@ def main():
         return ptr if len(ptr) == 3 else (*ptr, r.choice([0, 5, 5, 5, 5, 5, 5, 9]))
 
     records = []
+    predicates = [[predicate(r) for _ in range(16)] for _ in range(32)]
     for row in rows:
         mask, value, name, terms, excludes, ones = row
         if not supported(terms, features) or SKIP.match(name):
@@ -216,8 +276,11 @@ def main():
             regs = []
             if lookup(rows, insn) is not row:
                 continue
-            if insn >> 25 & 5 == 4:                 # loads and stores
-                fixed = memory.fix(insn)
+            if re.match("fsubr|fn?m(ad|sb)", name) and not insn >> 22 & 3:
+                continue                # reserved, but QEMU has a BFloat16 form
+            sve = insn >> 25 & 15 == 2 and re.match("ld|st|prf", name)
+            if insn >> 25 & 5 == 4 or sve:          # loads and stores
+                fixed = memory.sve(insn, name) if sve else memory.fix(insn)
                 if fixed is None:
                     continue
                 insn, regs = fixed
@@ -225,9 +288,22 @@ def main():
             # fault too, and either may be reported.
             if re.match("LDAPUR|STLUR|CPYF?E[RW]?T", name):
                 regs = [(reg, (*v, 0)) if isinstance(v, tuple) else (reg, v) for reg, v in regs]
+            # QEMU checks the tag of the base address for each element of a contiguous SVE
+            # access, so there all tags are the same.
+            if contiguous(name):
+                regs = [(reg, (*v, 5)) if isinstance(v, tuple) else (reg, v) for reg, v in regs]
             regs = [(reg, tagged(v) if isinstance(v, tuple) else v) for reg, v in regs]
             regs += [(NO_REG, 0)] * (3 - len(regs))
-            records.append((insn, fpcr(r), r.randrange(32), regs, name))
+            chosen = r.randrange(32)
+            # QEMU's loads that suppress faults return only zeros if the first active
+            # element is in the upper half of the vector.
+            if re.match("ld[nf]f", name) and contiguous(name):
+                first = 8 >> "8136".index(name[name.rindex("_") + 2])
+                step = 8 // first
+                pg = predicates[chosen][bits(insn, 12, 10)]
+                if not any(pg >> i * step & 1 for i in range(first)):
+                    continue
+            records.append((insn, fpcr(r), chosen, regs, name))
             done += 1
         if not done and not re.match("(CPYF?|SET)[PM]", name):      # tests/asm/mops.S
             raise SystemExit(f"no usable instances of {name}")
@@ -241,27 +317,33 @@ def main():
     def quad(v):
         """A value, or a pointer that usually has the right tag (see isa_runner.S)."""
         if not isinstance(v, tuple):
-            return f"{v:#x}"
-        return f"scratch + {v[1] + (v[2] << 56)}"
+            return f".quad {v:#x}"
+        if v[0] == "words":
+            return f".word scratch + {v[1]}, scratch + {v[2]}"
+        return f".quad scratch + {v[1] + (v[2] << 56)}"
 
     with open(args.output, "w") as f:
         f.write(f"    .equ DUMP, {int(args.only is not None)}\n    .include \"isa_runner.S\"\n")
         f.write("records:\n")
         for insn, fp, s, regs, name in records:
-            # A failed tag check of CAS is a write in QEMU, unlike other atomics.
-            ignored = name.startswith("CAS") << 6
+            # A failed tag check of CAS is a write in QEMU, unlike other atomics, and one
+            # of an SVE store is a read.
+            ignored = bool(re.match("CAS|st", name)) << 6 | contiguous(name) << 31
             f.write(f"    .word {insn:#x}, {fp:#x}, {s}, {ignored}   // {name}\n")
             for reg, v in regs:
-                f.write(f"    .quad {reg}, {quad(v)}\n")
+                f.write(f"    .quad {reg}\n    {quad(v)}\n")
         f.write("records_end:\n    .balign 16\nsets:\n")
-        for _ in range(32):
+        for i in range(32):
             values = [interesting(r) for _ in range(31)]
             for v in values:
                 f.write(f"    .quad {v:#x}\n")
-            f.write(f"    .quad {quad(tagged(('ptr', SCRATCH_MID)))}\n")
+            f.write(f"    {quad(tagged(('ptr', SCRATCH_MID)))}\n")
             for _ in range(64):
                 f.write(f"    .quad {interesting(r):#x}\n")
             f.write(f"    .quad {r.getrandbits(4) << 28:#x}, 0\n")
+            for p in predicates[i]:
+                f.write(f"    .hword {p:#x}\n")
+            f.write(f"    .hword {0xffff >> r.choice([0, 0, r.randrange(17)]):#x}\n    .balign 16\n")
         f.write("pattern:\n")
         for _ in range(128):
             f.write(f"    .quad {interesting(r):#x}\n")

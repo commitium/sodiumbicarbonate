@@ -26,11 +26,13 @@ static uint64_t id_register(const struct cpu *cpu, unsigned key)
     unsigned levels = cpu->m->start_el;
 
     switch (key) {
-    case SR(3, 0, 0, 4, 0):         /* ID_AA64PFR0: CSV3 CSV2 DIT RAS GIC SIMD FP ELs */
-        return 1ull << 60 | 1ull << 56 | 1ull << 48 | 1ull << 28 | 1ull << 24 | 1 << 20 |
+    case SR(3, 0, 0, 4, 0):         /* ID_AA64PFR0: CSV3 CSV2 DIT SVE RAS GIC SIMD FP ELs */
+        return 1ull << 60 | 1ull << 56 | 1ull << 48 | 1ull << 32 | 1ull << 28 | 1ull << 24 | 1 << 20 |
                1 << 16 | (levels >= 3) << 12 | (levels >= 2) << 8 | 1 << 4 | 1;
     case SR(3, 0, 0, 4, 1):         /* ID_AA64PFR1: MTE SSBS BT */
         return 3 << 8 | 2 << 4 | 1;
+    case SR(3, 0, 0, 4, 4):         /* ID_AA64ZFR0: I8MM SHA3 BF16 BitPerm AES SVE2 */
+        return 1ull << 44 | 1ull << 32 | 1 << 20 | 1 << 16 | 2 << 4 | 1;
     case SR(3, 0, 0, 5, 0):         /* ID_AA64DFR0: two breakpoints, two watchpoints */
         return 1 << 20 | 1 << 12 | 6;
     case SR(3, 0, 0, 6, 0):         /* ID_AA64ISAR0 */
@@ -132,6 +134,7 @@ static uint64_t *plain_register(struct cpu *cpu, unsigned key)
     switch (key) {
     case SR_BANKED(1, 0, 1): return &cpu->actlr[el];
     case SR(3, 0, 1, 0, 2): return &cpu->cpacr;
+    case SR_BANKED(1, 2, 0): return &cpu->zcr[el];
     case SR(3, 0, 1, 0, 5): return &cpu->rgsr;
     case SR(3, 0, 1, 0, 6): return &cpu->gcr;
     case SR_BANKED(5, 6, 0): return &cpu->tfsr[el];
@@ -315,7 +318,7 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
     }
     p = plain_register(cpu, key);
     if (p) {
-        *p = v;
+        *p = p >= cpu->zcr && p < cpu->zcr + 4 ? v & 15 : v;
         if (p == &cpu->cntvoff)
             machine_update_timers(cpu);
         return true;
@@ -546,6 +549,8 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
             return sysreg_trap(cpu, insn, 2);
     }
     if (fp_register(key) && !fp_enabled(cpu))
+        return STEP_TRAP;
+    if ((key & ~(7u << 11)) == SR(3, 0, 1, 2, 0) && !sve_enabled(cpu, true))    /* ZCR_ELx */
         return STEP_TRAP;
 
     if (read) {

@@ -98,6 +98,8 @@ struct cpu {
     bool yield;                 /* end this core's turn */
 
     union vreg vr[32];
+    uint16_t p[16], ffr;     /* SVE predicates, a bit for each byte */
+    uint64_t zcr[4];
     struct fp_state fp;     /* FPSR flags and decoded FPCR */
     uint32_t fpcr;
 

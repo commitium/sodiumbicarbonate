@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-__asm__(".arch armv8.5-a+memtag");
+__asm__(".arch armv8.5-a+memtag+sve");
 __asm__(".global _start\n_start: mov x0, sp\n    bl main\n    mov x8, #94\n    svc #0\n"
         "restorer: mov x8, #139\n    svc #0\n");
 void restorer(void);
@@ -77,6 +77,17 @@ static int fault_code(volatile char *p)
     return code;
 }
 
+/* Only the elements that an SVE load is to read have their tags checked. */
+static int sve_fault_code(char *p, unsigned long first, unsigned long end)
+{
+    code = 0;
+    __asm__ volatile("whilelo p0.b, xzr, %1; whilelo p1.b, xzr, %2\n"
+                     "ptrue p2.b; bic p0.b, p2/z, p1.b, p0.b\n"
+                     "ld1b {z0.b}, p0/z, [%0]; msr tco, #0"
+                     : : "r"(p), "r"(first), "r"(end) : "memory", "v0", "x0");
+    return code;
+}
+
 int main(void)
 {
     struct sigaction act = { handler, 0x44000004, restorer, 0 };    /* SA_SIGINFO, NODEFER */
@@ -101,6 +112,12 @@ int main(void)
     check(fault_code(p) == 0, "access through a good pointer");
     check(fault_code(other + 4096) == 9, "synchronous fault");
     check((address & ((1ull << 56) - 1)) == (uint64_t)mem + 4096, "fault address");
+    __asm__ volatile("stg %0, [%0]" : : "r"(other + 16) : "memory");
+    check(sve_fault_code(p + 8, 0, 8) == 0, "SVE load before a bad granule");
+    check(sve_fault_code(p + 8, 0, 9) == 9, "SVE load into a bad granule");
+    check(sve_fault_code(other + 8, 8, 16) == 0, "SVE load that starts late");
+    check(sve_fault_code(other + 8, 7, 16) == 9, "SVE load that starts too early");
+    __asm__ volatile("stg %0, [%0]" : : "r"(p + 16) : "memory");
     mode(2);
     check(fault_code(other) == 8, "asynchronous fault");
     mode(1);

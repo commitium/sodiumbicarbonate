@@ -5,10 +5,11 @@
  * the handler on SP_EL1, which points at the output frame.
  *
  * Frame: x0-x30, sp, v0-v31, nzcv, fpsr, esr, elr, far, rgsr, scratch memory and
- * its tags. That memory is tagged 5, except for some granules with 9; tag 0 in a
- * pointer matches everything (TCMA), which is what the runner itself relies on.
+ * its tags, p0-p15 and FFR. That memory is tagged 5, except (usually) for some
+ * granules with 9; tag 0 in a pointer matches everything (TCMA), which is what
+ * the runner itself relies on.
  */
-    .arch   armv8.5-a+crc+memtag
+    .arch   armv8.5-a+crc+memtag+sve2
     .equ    UART, 0x09000000
     .equ    F_V, 256
     .equ    F_NZCV, 768
@@ -19,8 +20,10 @@
     .equ    F_MEM, 816
     .equ    MEM_SIZE, 1024
     .equ    F_TAGS, F_MEM + MEM_SIZE
-    .equ    FRAME, F_TAGS + MEM_SIZE / 16
-    .equ    SET_SIZE, 784
+    .equ    F_PRED, F_TAGS + MEM_SIZE / 16
+    .equ    FRAME, F_PRED + 48
+    .equ    IN_PRED, 784            /* in a register set */
+    .equ    SET_SIZE, 832
 
     .section .text.start, "ax"
     .global _start
@@ -28,8 +31,10 @@ _start:
     msr     spsel, #1
     ldr     x0, =vectors
     msr     vbar_el1, x0
-    mov     x0, #3 << 20
+    mov     x0, #3 << 20 | 3 << 16
     msr     cpacr_el1, x0
+    isb
+    msr     s3_0_c1_c2_0, xzr       /* ZCR_EL1: vectors of 128 bits */
     /* Identity map: 1 GB of Device memory, then 1 GB of Normal memory. */
     ldr     x0, =0xf000             /* attribute 0 Device, 1 Normal and tagged */
     msr     mair_el1, x0
@@ -80,7 +85,7 @@ next:
     add     x5, x20, #16
     mov     w6, #3
 1:  ldp     x1, x2, [x5], #16
-    cmp     x1, #31
+    cmp     x1, #95                 /* x0-x30, sp, then halves of v0-v31 */
     b.hi    2f
     str     x2, [x4, x1, lsl #3]
 2:  subs    w6, w6, #1
@@ -100,6 +105,11 @@ next:
     mov     x8, #9 << 56
     tst     x2, #0x70
     csel    x7, x7, x8, ne
+    ldr     w9, [x20, #12]          /* bit 31: no granules with 9 */
+    tst     w9, #1 << 31
+    b.eq    2f
+    mov     x7, #5 << 56
+2:
     stg     x7, [x5], #16
     add     x2, x2, #16
     cmp     x2, #MEM_SIZE
@@ -136,6 +146,12 @@ next:
     ldr     x1, =in_frame + F_V
     .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
     ldr     q\n, [x1, #\n * 16]
+    .endr
+    add     x1, x4, #IN_PRED
+    ldr     p0, [x1, #16, mul vl]
+    wrffr   p0.b
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    ldr     p\n, [x1, #\n, mul vl]
     .endr
     mov     x30, x4
     ldp     x0, x1, [x30, #0]
@@ -180,6 +196,13 @@ handler:
     .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
     str     q\n, [x1, #\n * 16]
     .endr
+    add     x1, sp, #F_PRED
+    stp     xzr, xzr, [x1, #32]
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    str     p\n, [x1, #\n, mul vl]
+    .endr
+    rdffr   p0.b
+    str     p0, [x1, #16, mul vl]
     mrs     x0, spsr_el1
     and     x0, x0, #0xf0000000
     mrs     x1, fpsr

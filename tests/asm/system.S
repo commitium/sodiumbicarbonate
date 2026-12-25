@@ -213,6 +213,23 @@
     cmp     x2, #0x40
     svc     #0
 
+    /* SVE needs both CPACR_EL1.ZEN and FPEN. */
+    .irp    spsr, EL0, EL1H
+    .irp    zen, 0, 1, 2, 3
+    .irp    fpen, 0, 1, 2, 3
+    case    \spsr, 0, \fpen << 20 | \zen << 16
+    ptrue   p0.b
+    svc     #0
+    case    \spsr, 0, \fpen << 20 | \zen << 16
+    rdvl    x2, #1
+    svc     #0
+    .endr
+    case    \spsr, 0, 3 << 20 | \zen << 16     /* known.S has other values of FPEN */
+    mrs     x2, s3_0_c1_c2_0        /* ZCR_EL1 */
+    svc     #0
+    .endr
+    .endr
+
     /* Memory-copy instructions need permission from EL0. */
     case    EL0
     mov     x2, #0
