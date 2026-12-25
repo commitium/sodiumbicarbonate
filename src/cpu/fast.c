@@ -103,6 +103,25 @@ HANDLER(tbz) { return branch_if(cpu, !(cpu->r[op->rd] >> op->extra & 1), op); }
 HANDLER(tbnz) { return branch_if(cpu, cpu->r[op->rd] >> op->extra & 1, op); }
 HANDLER(ret) { cpu->pc = mmu_branch_target(cpu, cpu->r[op->rn]); return STEP_OK; }
 
+/* PACIASP, AUTIASP and so on */
+HANDLER(pointer_authentication) { return pauth_hint(cpu, op->extra); }
+
+/* Registers that the kernel reads all the time. With op->extra, from which level on. */
+HANDLER(mrs_tpidr)
+{
+    if (UNLIKELY(cpu->el < op->extra))
+        return general_branch(cpu, op);
+    cpu->r[op->rd] = cpu->tpidr[op->extra];
+    return next(cpu);
+}
+HANDLER(mrs_sp_el0)
+{
+    if (UNLIKELY(!cpu->el || !cpu->spsel))
+        return general_branch(cpu, op);
+    cpu->r[op->rd] = cpu->sp_el[0];
+    return next(cpu);
+}
+
 /* ---- Loads and stores of general registers ---- */
 
 enum { R_ZERO = 31, R_UNUSED = 32, R_SP = 33 };
@@ -431,6 +450,16 @@ static void decode_branch(struct fast_op *op, uint32_t insn)
         op->run = bit(insn, 24) ? tbnz : tbz;
     } else if ((insn & 0xfffffc1f) == 0xd65f0000) {
         op->run = ret;
+    } else if ((insn & 0xffffff1f) == 0xd503231f) {
+        op->extra = (uint8_t)bits(insn, 11, 5);
+        op->run = pointer_authentication;
+    } else if ((insn & ~31u) == 0xd53bd040 || (insn & ~31u) == 0xd538d080 || (insn & ~31u) == 0xd53cd040) {
+        op->rd = dest(rt);
+        op->extra = bits(insn, 18, 16) == 3 ? 0 : bits(insn, 18, 16) == 0 ? 1 : 2;
+        op->run = mrs_tpidr;
+    } else if ((insn & ~31u) == 0xd5384100) {
+        op->rd = dest(rt);
+        op->run = mrs_sp_el0;
     }
 }
 

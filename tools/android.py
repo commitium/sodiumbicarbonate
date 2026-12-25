@@ -6,7 +6,7 @@ Usage: tools/android.py IMAGES OUTPUT_DIR [--bootconfig KEY=VALUE]...
 IMAGES is the unpacked aosp_cf_arm64_only_phone-img-*.zip; tools/get-android.sh gets
 it. Writes Image, ramdisk.img and disk.img, and prints the kernel command line. What
 the Pixel 11's board needs in addition goes to pixel-cmdline.
-Needs avbtool, lz4 and simg2img (Fedora: android-tools, lz4).
+Needs avbtool, lz4, simg2img and lpmake (Fedora: android-tools, lz4).
 
 This does the work of Cuttlefish's launcher and boot loader: a partition table, and
 the settings that Android expects from a boot loader.
@@ -158,11 +158,32 @@ def write_disk(path, partitions):
                         offset += len(block)
 
 
+def other_system(raw, directory, scratch):
+    """A super partition with the vendor's part of this one and the system of another phone."""
+    ours = ["vendor", "vendor_dlkm", "odm", "odm_dlkm", "system_dlkm"]
+    theirs = ["system", "system_ext", "product"]
+    subprocess.run(["lpunpack", *(f"--partition={n}_a" for n in ours), raw, scratch], check=True,
+                   stdout=subprocess.DEVNULL)     # ours is the kernel command line
+    os.remove(raw)
+    files = {n: os.path.join(scratch, n + "_a.img") for n in ours}
+    files.update({n: os.path.join(directory, n + ".img") for n in theirs})
+    sizes = {n: os.path.getsize(f) for n, f in files.items()}
+    total = (sum(sizes.values()) + 64 * MIB + MIB - 1) // MIB * MIB
+    command = ["lpmake", "--metadata-size=65536", "--metadata-slots=3", "--super-name=super", "--virtual-ab",
+               f"--device=super:{total}", f"--group=phone_a:{total - 16 * MIB}", "--output=" + raw]
+    for n, f in files.items():
+        command += [f"--partition={n}_a:readonly:{sizes[n]}:phone_a", f"--image={n}_a={f}"]
+        command.append(f"--partition={n}_b:readonly:0:phone_a")
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    return raw
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("images")
     p.add_argument("output")
     p.add_argument("--bootconfig", action="append", default=[], metavar="KEY=VALUE")
+    p.add_argument("--system", metavar="DIR", help="take system, system_ext and product from a phone's factory image")
     p.add_argument("--verity", action="store_true", help="have the kernel check every block it reads")
     p.add_argument("--keep-disk", action="store_true", help="only replace the kernel and the ramdisk")
     args = p.parse_args()
@@ -202,6 +223,8 @@ def main():
     if not args.keep_disk:
         raw = os.path.join(scratch, "super.raw")
         subprocess.run(["simg2img", image("super"), raw], check=True)
+        if args.system:
+            raw = other_system(raw, args.system, scratch)
         partitions = []
         for name in SLOTTED:
             file = os.path.join(scratch, name + ".img")

@@ -35,6 +35,19 @@ static enum mmu_idx access_idx(const struct cpu *cpu, bool unprivileged)
 static uint64_t copy_bytes(struct cpu *cpu, uint64_t dst, uint64_t src, uint64_t n, bool backward,
                            enum mmu_idx ridx, enum mmu_idx widx)
 {
+    const struct tlb_entry *from = &cpu->tlb[ridx][(src >> 12) & (TLB_SIZE - 1)];
+    const struct tlb_entry *to = &cpu->tlb[widx][(dst >> 12) & (TLB_SIZE - 1)];
+
+    /* Neither side leaves its page. If both are RAM that needs no checks, it is quick. */
+    if (n && from->tag_r == (src & ~PAGE_MASK_4K) && to->tag_w == (dst & ~PAGE_MASK_4K)) {
+        const uint8_t *s = from->host + (src & PAGE_MASK_4K);
+        uint8_t *d = to->host + (dst & PAGE_MASK_4K);
+
+        if (s + n <= d || d + n <= s) {
+            memcpy(d, s, n);
+            return n;
+        }
+    }
     for (uint64_t i = 0; i < n; i++) {
         uint64_t k = backward ? n - 1 - i : i;
         uint8_t b;

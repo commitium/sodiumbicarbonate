@@ -8,105 +8,78 @@
 #define ROUNDS 2                /* QARMA3; QARMA5 has 4 and another S-box */
 #define ALPHA 0xc0ac29b7c97c50ddull
 
-static unsigned nibble(uint64_t v, unsigned i)
+/* The 16 nibbles of a value, called cells, in a byte each. */
+typedef uint8_t cells __attribute__((vector_size(16)));
+#define INLINE static inline __attribute__((always_inline))
+/* Cell i of the result is cell map[i], or table[cell i]. */
+#define SHUFFLE(v, ...) __builtin_shuffle(v, (cells){ __VA_ARGS__ })
+#define LOOK_UP(v, ...) __builtin_shuffle((cells){ __VA_ARGS__ }, v)
+
+INLINE cells unpack(uint64_t v)
 {
-    return v >> (4 * i) & 0xf;
+    const uint64_t mask = 0x0f0f0f0f0f0f0f0full;
+    typedef uint64_t pair __attribute__((vector_size(16)));
+
+    pair halves = { v & mask, v >> 4 & mask };
+
+    return SHUFFLE((cells)halves, 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
 }
 
-/* Output nibble i is input nibble map[i]. */
-static uint64_t shuffle(uint64_t v, const uint8_t map[16])
+INLINE uint64_t pack(cells v)
 {
-    uint64_t r = 0;
+    typedef uint64_t pair __attribute__((vector_size(16)));
+    pair p = (pair)SHUFFLE(v, 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
 
-    for (unsigned i = 0; i < 16; i++)
-        r |= (uint64_t)nibble(v, map[i]) << (4 * i);
-    return r;
+    return p[0] | p[1] << 4;
 }
 
-static uint64_t cell_shuffle(uint64_t v)
-{
-    static const uint8_t map[16] = { 13, 6, 11, 0, 7, 12, 1, 10, 8, 3, 14, 5, 2, 9, 4, 15 };
-
-    return shuffle(v, map);
-}
-
-static uint64_t cell_inv_shuffle(uint64_t v)
-{
-    static const uint8_t map[16] = { 3, 6, 12, 9, 14, 11, 1, 4, 8, 13, 7, 2, 5, 0, 10, 15 };
-
-    return shuffle(v, map);
-}
-
+INLINE cells cell_shuffle(cells v) { return SHUFFLE(v, 13, 6, 11, 0, 7, 12, 1, 10, 8, 3, 14, 5, 2, 9, 4, 15); }
+INLINE cells cell_inv_shuffle(cells v) { return SHUFFLE(v, 3, 6, 12, 9, 14, 11, 1, 4, 8, 13, 7, 2, 5, 0, 10, 15); }
 /* An involution, so it is its own inverse. */
-static uint64_t substitute(uint64_t v)
-{
-    static const uint8_t box[16] = { 10, 13, 14, 6, 15, 7, 3, 5, 9, 8, 0, 12, 11, 1, 2, 4 };
-    uint64_t r = 0;
+INLINE cells substitute(cells v) { return LOOK_UP(v, 10, 13, 14, 6, 15, 7, 3, 5, 9, 8, 0, 12, 11, 1, 2, 4); }
 
-    for (unsigned i = 0; i < 16; i++)
-        r |= (uint64_t)box[nibble(v, i)] << (4 * i);
-    return r;
+/*
+ * With rows A to D of four cells each, and rotations of cells by 1 or 2 bits:
+ * D1^C2^B1, D2^C1^A1, D1^B1^A2, C1^B2^A1.
+ */
+INLINE cells multiply(cells v)
+{
+    cells once = SHUFFLE(v, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11) ^
+                 SHUFFLE(v, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3);
+    cells twice = SHUFFLE(v, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7);
+
+    return LOOK_UP(once, 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15) ^
+           LOOK_UP(twice, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
 }
 
-static unsigned rotate_cell(unsigned cell, unsigned n)
+/* Some cells of the tweak also go one step through a shift register. */
+INLINE cells tweak_shuffle(cells v)
 {
-    return (cell << n | cell >> (4 - n)) & 0xf;
+    const cells stepped = { 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 0, 255, 255 };
+    cells moved = SHUFFLE(v, 4, 5, 6, 7, 11, 2, 3, 8, 12, 13, 14, 15, 0, 1, 10, 9);
+
+    return (moved & ~stepped) | (LOOK_UP(moved, 0, 8, 9, 1, 2, 10, 11, 3, 4, 12, 13, 5, 6, 14, 15, 7) & stepped);
 }
 
-static uint64_t multiply(uint64_t v)
+INLINE cells tweak_inv_shuffle(cells v)
 {
-    uint64_t r = 0;
+    const cells stepped = { 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 0, 255, 255 };
+    cells back = (v & ~stepped) | (LOOK_UP(v, 0, 3, 4, 7, 8, 11, 12, 15, 1, 2, 5, 6, 9, 10, 13, 14) & stepped);
 
-    for (unsigned i = 0; i < 4; i++) {
-        unsigned a = nibble(v, i), b = nibble(v, i + 4), c = nibble(v, i + 8), d = nibble(v, i + 12);
-
-        r |= (uint64_t)(rotate_cell(c, 1) ^ rotate_cell(b, 2) ^ rotate_cell(a, 1)) << (4 * i + 48);
-        r |= (uint64_t)(rotate_cell(d, 1) ^ rotate_cell(b, 1) ^ rotate_cell(a, 2)) << (4 * i + 32);
-        r |= (uint64_t)(rotate_cell(d, 2) ^ rotate_cell(c, 1) ^ rotate_cell(a, 1)) << (4 * i + 16);
-        r |= (uint64_t)(rotate_cell(d, 1) ^ rotate_cell(c, 2) ^ rotate_cell(b, 1)) << (4 * i);
-    }
-    return r;
+    return SHUFFLE(back, 12, 13, 5, 6, 0, 1, 2, 3, 7, 15, 14, 4, 8, 9, 10, 11);
 }
 
-static const uint8_t tweak_map[16] = { 4, 5, 6, 7, 11, 2, 3, 8, 12, 13, 14, 15, 0, 1, 10, 9 };
-static const uint16_t tweak_rotated = 1 << 2 | 1 << 4 | 1 << 7 | 1 << 11 | 1 << 12 | 1 << 14 | 1 << 15;
-
-static uint64_t tweak_shuffle(uint64_t v)
-{
-    uint64_t r = 0;
-
-    for (unsigned i = 0; i < 16; i++) {
-        unsigned cell = nibble(v, tweak_map[i]);
-
-        if (tweak_rotated >> i & 1)
-            cell = cell >> 1 | ((cell ^ cell >> 1) & 1) << 3;
-        r |= (uint64_t)cell << (4 * i);
-    }
-    return r;
-}
-
-static uint64_t tweak_inv_shuffle(uint64_t v)
-{
-    uint64_t r = 0;
-
-    for (unsigned i = 0; i < 16; i++) {
-        unsigned cell = nibble(v, i);
-
-        if (tweak_rotated >> i & 1)
-            cell = (cell << 1 & 0xf) | ((cell ^ cell >> 3) & 1);
-        r |= (uint64_t)cell << (4 * tweak_map[i]);
-    }
-    return r;
-}
-
+#ifdef __x86_64__
+__attribute__((target_clones("avx2", "default")))       /* the first has an instruction for shuffles */
+#endif
 static uint64_t qarma3(uint64_t data, uint64_t modifier, struct pauth_key key)
 {
     static const uint64_t rc[] = { 0, 0x13198a2e03707344ull, 0xa4093822299f31d0ull };
-    uint64_t k0 = key.hi, k1 = key.lo, tweak = modifier, v = data ^ k0;
-    uint64_t modk0 = k0 << 63 | (k0 >> 2) << 1 | ((k0 >> 63 ^ k0 >> 1) & 1);
+    cells k0 = unpack(key.hi), k1 = unpack(key.lo), tweak = unpack(modifier), v = unpack(data) ^ k0;
+    cells modk0 = unpack(key.hi << 63 | (key.hi >> 2) << 1 | ((key.hi >> 63 ^ key.hi >> 1) & 1));
 
     for (unsigned i = 0; i <= ROUNDS; i++) {
-        v ^= k1 ^ tweak ^ rc[i];
+        v ^= k1 ^ tweak ^ unpack(rc[i]);
         if (i)
             v = multiply(cell_shuffle(v));
         v = substitute(v);
@@ -122,9 +95,9 @@ static uint64_t qarma3(uint64_t data, uint64_t modifier, struct pauth_key key)
         if (i < ROUNDS)
             v = cell_inv_shuffle(multiply(v));
         tweak = tweak_inv_shuffle(tweak);
-        v ^= rc[ROUNDS - i] ^ k1 ^ tweak ^ ALPHA;
+        v ^= unpack(rc[ROUNDS - i] ^ ALPHA) ^ k1 ^ tweak;
     }
-    return v ^ modk0;
+    return pack(v ^ modk0);
 }
 
 static uint64_t compute_pac(struct cpu *cpu, uint64_t data, uint64_t modifier, enum pauth_kind k)

@@ -1541,7 +1541,7 @@ static void call_interpreter(struct jit *j, uint32_t insn, uint32_t op)
     unsigned group = bits(insn, 28, 25);
     struct detour *d;
 
-    if (group == 7 || group == 15) {
+    if (group == 7 || group == 15 || (insn & 0xfff00000) == 0xd5300000) {       /* MRS */
         /* Of the general registers these only read Rn or Rm, and only write Rd. */
         int rd = j->where[bits(insn, 4, 0)];
 
@@ -1821,6 +1821,12 @@ static uint32_t translate(struct jit *j, struct cpu *cpu, unsigned offset)
         case 5: case 13: done = dp_reg(j, insn); break;
         case 4: case 6: case 12: case 14: done = load_store(j, insn, address(op)); break;
         case 7: case 15: done = vector(j, insn); break;
+        case 10: case 11:
+            if ((insn & ~31u) == 0xd53bd040) {          /* MRS TPIDR_EL0 */
+                rm(j, true, LOAD, def(j, dest(bits(insn, 4, 0))), RBX, CPU(tpidr));
+                done = true;
+            }
+            break;
         }
         if (!done)
             call_interpreter(j, insn, address(op));
