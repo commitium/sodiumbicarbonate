@@ -23,7 +23,7 @@ head -c 5000000 /dev/urandom > "$tmp/files/random"
 truncate -s 64M "$tmp/disk"
 mkfs.ext4 -q -d "$tmp/files" "$tmp/disk"
 # The kernel accepts several archives in a row.
-cp "$programs/regs" "$programs/mte_user" "$programs/sme_user" "$programs/perf_user" "$programs/kvm" "$tmp/root/"
+cp "$programs/regs" "$programs/mte_user" "$programs/sme_user" "$programs/perf_user" "$programs/step_user" "$programs/kvm" "$tmp/root/"
 (cd "$tmp/root" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) | cat "$dir/initramfs.gz" - > "$tmp/initramfs"
 sed "s,/tmp/,$tmp/tmp/,g" "$tmp/work" > "$tmp/host"
 LC_ALL=C sh "$tmp/host" > "$tmp/expected" 2>/dev/null
@@ -37,6 +37,7 @@ dmesg | grep -o 'crng init done'
 /regs
 /mte_user
 /perf_user
+/step_user
 echo "cores $(nproc)"
 echo "C1-Ultra $(grep -c 'CPU part.*0xd8c' /proc/cpuinfo), C1-Pro $(grep -c 'CPU part.*0xd8b' /proc/cpuinfo)"
 a=$(cut -d. -f1 /proc/uptime); sleep 3; b=$(cut -d. -f1 /proc/uptime); echo "slept $((b - a))"
@@ -83,6 +84,7 @@ check '^registers fine$'
 check '^crng init done$'            # with the firmware's random numbers
 check '^memory tagging works$'
 check '^performance counters work$'
+check '^single-stepping works$'
 check '^slept [34]$'
 check 'reboot: Power down'
 check '^1 kind of file in 7 copies$'

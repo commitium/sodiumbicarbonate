@@ -332,6 +332,8 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
         else if (p >= cpu->smcr && p < cpu->smcr + 4)
             v &= 15 | 1 << 30;                              /* LEN, EZT0 */
         *p = v;
+        if (p == &cpu->mdscr)
+            cpu_set_line(cpu, LINE_STEP, v & 1);
         if (p == &cpu->cntvoff)
             machine_update_timers(cpu);
         return true;

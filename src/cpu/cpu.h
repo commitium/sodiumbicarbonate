@@ -77,6 +77,7 @@ struct pauth_key {
 enum cpu_line {
     LINE_IRQ = 1, LINE_FIQ = 2, LINE_VIRQ = 4, LINE_VFIQ = 8,
     LINE_VF = 16, LINE_VI = 32, LINE_VSE = 64,
+    LINE_STEP = 128,        /* not an interrupt: software step may be on */
 };
 
 /* Translation contexts with separate TLBs. */
@@ -144,6 +145,7 @@ struct cpu {
     uint64_t tpidr[4], tpidrro, contextidr[4];
     uint64_t cpacr, cptr[4], hcr, vttbr, vtcr, hpfar, mdcr[4], hstr, scr, par;
     uint64_t vpidr, vmpidr, mdscr, osdlr, oslsr, csselr, disr, vsesr, vdisr;
+    bool stepped, stepped_exclusive;    /* an instruction ran since the last exception, a load-exclusive */
     uint64_t dbgbvr[2], dbgbcr[2], dbgwvr[2], dbgwcr[2], lor[4];
     uint64_t cntkctl, cnthctl, cntvoff, cntps_ctl, cntps_cval;
     uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval, cnthp_ctl, cnthp_cval;

@@ -48,7 +48,7 @@ guest_program(hello ${ASM_DIR}/hello.S)
 guest_test(hello)
 set_tests_properties(hello PROPERTIES PASS_REGULAR_EXPRESSION "hello from Tensor G6")
 
-foreach(name mops system fpstate)
+foreach(name mops system fpstate step)
   guest_program(${name} ${ASM_DIR}/${name}.S)
   guest_test(${name})
 endforeach()
@@ -132,7 +132,12 @@ add_custom_command(
   COMMAND ${AARCH64_CC} -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -nostdlib
           -static -o perf_user ${CMAKE_CURRENT_SOURCE_DIR}/guest/perf_user.c
   DEPENDS guest/perf_user.c VERBATIM)
-add_custom_target(linux_programs ALL DEPENDS regs kvm mte_user sme_user perf_user)
+add_custom_command(
+  OUTPUT step_user
+  COMMAND ${AARCH64_CC} -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -nostdlib
+          -static -o step_user ${CMAKE_CURRENT_SOURCE_DIR}/guest/step_user.c
+  DEPENDS guest/step_user.c VERBATIM)
+add_custom_target(linux_programs ALL DEPENDS regs kvm mte_user sme_user perf_user step_user)
 if(EXISTS ${G6_LINUX_DIR}/Image)
   add_test(NAME linux COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
            ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR})

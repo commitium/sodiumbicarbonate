@@ -82,6 +82,21 @@ uint32_t cpu_pack_pstate(const struct cpu *cpu)
            (uint32_t)cpu->ssbs << 12 | cpu->btype << 10 | cpu->daif << 6 | cpu->el << 2 | cpu->spsel;
 }
 
+/* The exception level that debug exceptions go to. */
+static unsigned debug_target(const struct cpu *cpu)
+{
+    return cpu->m->start_el >= 2 && (cpu->hcr & HCR_TGE || cpu->mdcr[2] >> 8 & 1) ? 2 : 1;
+}
+
+/* Is software step on for code at this level, with this value of PSTATE.D? */
+static bool step_enabled(const struct cpu *cpu, unsigned el, bool masked)
+{
+    unsigned target = debug_target(cpu);
+
+    return (cpu->mdscr & 1) && !(cpu->oslsr & 2) &&
+           (el < target || (el == target && cpu->mdscr >> 13 & 1 && !masked));
+}
+
 enum step_result cpu_eret(struct cpu *cpu, uint64_t target)
 {
     unsigned from = cpu->el;
@@ -91,6 +106,8 @@ enum step_result cpu_eret(struct cpu *cpu, uint64_t target)
                    (el == 2 && cpu->m->start_el < 2) || (el == 1 && (cpu->hcr & HCR_TGE) &&
                    cpu->m->start_el >= 2);
 
+    cpu->ss = spsr >> 21 & 1 && !step_enabled(cpu, cpu->el, cpu->daif & 8) &&
+              step_enabled(cpu, illegal ? cpu->el : el, spsr >> 9 & 1);
     cpu->n = spsr >> 31 & 1;
     cpu->z = spsr >> 30 & 1;
     cpu->c = spsr >> 29 & 1;
@@ -103,7 +120,6 @@ enum step_result cpu_eret(struct cpu *cpu, uint64_t target)
     cpu->daif = spsr >> 6 & 0xf;
     cpu->btype = spsr >> 10 & 3;
     cpu->il = illegal || (spsr >> 20 & 1);
-    cpu->ss = false;        /* software step is not implemented */
     if (!illegal)
         set_el(cpu, el, mode & 1);
     cpu->excl_valid = false;
@@ -129,7 +145,7 @@ static void enter_exception(struct cpu *cpu, unsigned target, enum vector vec, u
     cpu->daif = 0xf;
     cpu->btype = 0;
     cpu->tco = true;
-    cpu->il = cpu->ss = cpu->uao = false;
+    cpu->il = cpu->ss = cpu->uao = cpu->stepped = false;
     if (target == 1 && !(cpu->sctlr[1] & SCTLR_SPAN))
         cpu->pan = true;
     cpu->ssbs = (cpu->sctlr[target] & SCTLR_DSSBS) != 0;
@@ -467,12 +483,43 @@ static enum step_result step(struct cpu *cpu)
     case STEP_FAULT:
         return take_mem_fault(cpu, insn);
     case STEP_TRAP:
+        if (cpu->trap.after)
+            cpu->ss = false;            /* the instruction is complete */
         return take_sync(cpu, sync_target(cpu, cpu->trap.target_el), cpu->trap.ec,
                          cpu->trap.iss, cpu->pc + (cpu->trap.after ? 4 : 0),
                          cpu->trap.has_far, cpu->trap.far);
     default:
         return res;
     }
+}
+
+/*
+ * One instruction with MDSCR_EL1.SS set. PSTATE.SS says whether it may still run,
+ * after that comes the exception.
+ */
+static enum step_result debugged_step(struct cpu *cpu)
+{
+    enum step_result res;
+    unsigned target = debug_target(cpu);
+    uint32_t insn;
+
+    if (!step_enabled(cpu, cpu->el, cpu->daif & 8))
+        return step(cpu);
+    if (!cpu->ss)
+        return take_sync(cpu, target, EC_STEP + (cpu->el == target),
+                         0x22 | (uint32_t)cpu->stepped << 24 | (uint32_t)(cpu->stepped && cpu->stepped_exclusive) << 6,
+                         cpu->pc, false, 0);
+    cpu->stepped = true;                /* unless there is an exception */
+    cpu->stepped_exclusive = false;
+    if ((cpu->pc & ~0xffcull) == cpu->fetch_va || fetch_page(cpu)) {
+        memcpy(&insn, cpu->fetch_host + (cpu->pc & 0xfff), 4);
+        /* LDXR, LDAXR, LDXP and LDAXP, but not CASP */
+        cpu->stepped_exclusive = (insn & 0x3fc00000) == 0x08400000 && (insn >> 31 || !(insn >> 21 & 1));
+    }
+    res = step(cpu);
+    cpu->ss = false;
+    cpu->waiting = false;               /* WFI may end at any time */
+    return res;
 }
 
 enum step_result cpu_run(struct cpu *cpu, unsigned n, unsigned *executed)
@@ -485,7 +532,7 @@ enum step_result cpu_run(struct cpu *cpu, unsigned n, unsigned *executed)
         if (__builtin_expect(cpu->lines, 0))
             take_interrupt(cpu);
         cpu->ticks++;                   /* first, as the exception level may change */
-        res = step(cpu);
+        res = __builtin_expect(cpu->lines & LINE_STEP, 0) ? debugged_step(cpu) : step(cpu);
     }
     *executed = i;
     return res;

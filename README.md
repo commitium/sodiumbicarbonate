@@ -27,7 +27,7 @@ that name, for running the same tests on both. Clock speeds come from press
 coverage and only describe the cores: this is not a timing simulator, and every
 instruction counts as one cycle.
 
-Known to be missing: VHE, software step, breakpoints and watchpoints, LPIs, the
+Known to be missing: VHE, hardware breakpoints and watchpoints, LPIs, the
 SME2.1 and FP8 instructions of the real cores, and the real cache sizes. Some ID
 register values are guesses, as Arm's manuals for the cores could not be read.
 
