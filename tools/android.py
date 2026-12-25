@@ -4,7 +4,8 @@
 Usage: tools/android.py IMAGES OUTPUT_DIR [--bootconfig KEY=VALUE]...
 
 IMAGES is the unpacked aosp_cf_arm64_only_phone-img-*.zip; tools/get-android.sh gets
-it. Writes Image, ramdisk.img and disk.img, and prints the kernel command line.
+it. Writes Image, ramdisk.img and disk.img, and prints the kernel command line. What
+the Pixel 11's board needs in addition goes to pixel-cmdline.
 Needs avbtool, lz4 and simg2img (Fedora: android-tools, lz4).
 
 This does the work of Cuttlefish's launcher and boot loader: a partition table, and
@@ -78,6 +79,12 @@ BOOTCONFIG = {
     "androidboot.vendor.apex.com.google.emulated.camera.provider.hal":
         "com.google.emulated.camera.provider.hal",
 }
+
+# What to add for the Pixel 11's device tree. This kernel uses a device after freeing it
+# when it finds the circular dependencies there, unless told not to enforce them. The
+# driver has to be there before the hypervisor (pKVM) closes itself off.
+PIXEL = ("earlycon=uart8250,mmio32,0x3bdd6000 console=ttyS0,12500000n8 fw_devlink=permissive "
+         "kvm-arm.protected_modules=pkvm_iommu_temp")
 
 
 def boot_image(path):
@@ -206,6 +213,8 @@ def main():
         partitions += [(name, None, size) for name, size in EMPTY]
         write_disk(os.path.join(args.output, "disk.img"), partitions)
     shutil.rmtree(scratch)
+    with open(os.path.join(args.output, "pixel-cmdline"), "w") as f:
+        print(PIXEL, file=f)
     # Without the kernel's checks of its own memory, which cost a lot of time.
     print(cmdline, "kasan=off")
 

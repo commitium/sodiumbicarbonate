@@ -5,8 +5,9 @@ Tensor G6 (Pixel 11). See [plan.md](plan.md) for the milestones.
 
 **Status: M7 done, M8 open.** It boots the Pixel 11's own kernel
 (Android 17, Linux 6.18), with Google's device tree for the chip, to a shell on
-all seven cores. It also boots all of Android 17, but as AOSP's virtual phone
-(Cuttlefish), with that one's kernel, not yet with the Pixel's.
+all seven cores. It also boots all of Android 17: that of AOSP's virtual phone
+(Cuttlefish), with Android's generic kernel, on either board. It is not the Pixel's
+own system.
 
 No UFS storage, display controller, GPU, TPU or any other Pixel hardware beyond the
 cores, interrupt controller, timers and serial port is modelled. Instead there are
@@ -84,8 +85,17 @@ This downloads 1.3 GB from Android's public build server, and needs `android-too
     ../../build/g6emu -j -m 4096 -k Image -i ramdisk.img -b disk.img -g 720x1280 -w 5900 \
         -l log.txt -c "console=ttyAMA0 $(cat cmdline)"
 
-The first start took about 20 minutes on a 12-thread PC. Android's own log goes to
+The first start took about 12 minutes on a 12-thread PC. Android's own log goes to
 `log.txt`. There is no network, sound, telephone or GPU; the cores do all the drawing.
+
+For the same on the Pixel 11's board, with its device tree and the protected
+hypervisor below Android, get `images/pixel` as above, and use these options instead
+of `-c`:
+
+        -e 2 -d ../pixel/malibu-b0.dtb -c "$(cat cmdline) $(cat pixel-cmdline)"
+
+The kernel is Android's generic one, which the phone is based on. GrapheneOS's
+kernel, used above, only takes its own drivers and has none for the display.
 
 Ctrl-A x quits. Run `cmake -B build` again afterwards to add the boot tests.
 `build/g6emu` without arguments lists the options.
