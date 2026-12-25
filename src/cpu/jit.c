@@ -15,8 +15,11 @@
  * - cpu->pc is only right when something needs it: a block knows its offset in the page, and
  *   cpu->fetch_va is the page.
  *
- * Each host thread has its own translations, so nothing here needs locks. When the
- * memory for them is full, all are thrown away.
+ * All cores share the translations. Making one takes a lock, finding and running one does
+ * not: a block is published when it is complete, and jumps are changed in one write. When
+ * the memory for them is full, all are thrown away, once no core is running any.
+ *
+ * What is rarely needed goes to a memory area of its own, to keep the rest close together.
  */
 #include "cpu/jit.h"
 
@@ -30,6 +33,9 @@ unsigned jit_run(struct cpu *cpu) { (void)cpu; return JIT_STEP; }
 
 #else
 
+#include <immintrin.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,17 +47,18 @@ unsigned jit_run(struct cpu *cpu) { (void)cpu; return JIT_STEP; }
 #include "mem/mmu.h"
 #include "soc/machine.h"
 
-#define CODE_SIZE (48u << 20)
-#define DATA_SIZE (16u << 20)       /* constants and struct fast_op, behind the code */
-#define BLOCK_ROOM (64u << 10)      /* more than one block can take */
-#define MAX_PAGES 8192
-#define HASH_SIZE 4096
+/* All of this has to be within the 1 GB that MAP_32BIT is good for. Used as needed. */
+#define CODE_SIZE (256u << 20)
+#define COLD_SIZE (384u << 20)      /* what is rarely needed, behind the code */
+#define DATA_SIZE (160u << 20)      /* constants and struct fast_op, behind that */
+#define BLOCK_ROOM (64u << 10)      /* more than one block can take, of each */
+#define MAX_PAGES 65536
+#define HASH_SIZE 65536
 #define MAX_INSNS 64
 
 struct jit_page {
     uint32_t block[1024];           /* addresses of translations; 0 for none yet */
     const uint8_t *host;
-    struct fast_op *ops;            /* the interpreter's table */
     struct jit_page *next;
 };
 
@@ -67,11 +74,20 @@ struct detour {
     uint16_t dirty;
 };
 
+/* A jump to a block that there was no translation of yet. */
+struct missing {
+    uint8_t *site;                  /* where its distance is */
+    int offset;
+};
+
 struct jit {
     uint8_t *base, *p, *start;      /* p: where to write; start: behind the shared parts */
-    uint8_t *data;                  /* goes up from base + CODE_SIZE */
+    uint8_t *cold;                  /* goes up from base + CODE_SIZE */
+    uint8_t *data;                  /* and this from the end of that */
     struct jit_page *pages, *hash[HASH_SIZE];
     unsigned npages, generation;
+    pthread_mutex_t lock;           /* for all of this, except to read hash */
+    bool full, closing;             /* no room; being emptied, so keep out */
     struct cpu *cpus[G6_NCORES];
     unsigned ncpus;
     /* Shared parts. */
@@ -90,6 +106,9 @@ struct jit {
     bool sp_aligned;                /* known to be */
     struct detour detours[MAX_INSNS * 2];
     unsigned ndetours;
+    struct missing missing[4];
+    unsigned nmissing;
+    uint32_t entry;
 };
 
 /* ---- Writing x86-64 instructions ---- */
@@ -437,27 +456,43 @@ static void set_pc(struct jit *j, int offset, int temp)
     rm(j, true, MOV, temp, RBX, CPU(pc));
 }
 
-/* To an address in or near the page. Registers have been written back. */
-static void go_to(struct jit *j, int offset)
+static uint32_t get_block(const struct jit_page *page, unsigned offset)
 {
-    if (offset >= 0 && offset < 4096) {
-        uint8_t *site;
+    return __atomic_load_n(&page->block[offset / 4], __ATOMIC_ACQUIRE);
+}
 
-        if (j->page->block[offset / 4]) {
-            jump_to(j, (const uint8_t *)(uintptr_t)j->page->block[offset / 4]);
-            return;
-        }
-        /* jit_link() will make this jump, which goes on right here for now, a direct one. */
-        site = jump(j, ALWAYS);
-        land(j, site);
-        set_pc(j, offset, RAX);
-        mov_imm(j, RSI, address(site));
-        jump_to(j, j->link);
-        return;
+/* To an address in or near the page, if the condition holds. Registers have been written back. */
+static void go_to(struct jit *j, int cc, int offset)
+{
+    bool inside = offset >= 0 && offset < 4096;
+    uint32_t block = !inside ? 0 : (unsigned)offset == j->offset ? j->entry : get_block(j->page, (unsigned)offset);
+
+    if (block) {
+        set_target(jump(j, cc), (const uint8_t *)(uintptr_t)block);
+    } else if (cc == ALWAYS && !inside) {
+        rm(j, true, LOAD, RAX, RBX, CPU(fetch_va));
+        rm(j, true, LEA, RAX, RAX, offset);
+        jump_to(j, j->lookup);
+    } else {
+        /* link_block() writes its distance, in one piece as it is aligned, while others may run it. */
+        while (((uintptr_t)j->p + (cc == ALWAYS ? 1 : 2)) & 3)
+            byte(j, 0x90);
+        j->missing[j->nmissing++] = (struct missing){ jump(j, cc), offset };
     }
-    rm(j, true, LOAD, RAX, RBX, CPU(fetch_va));
-    rm(j, true, LEA, RAX, RAX, offset);
-    jump_to(j, j->lookup);
+}
+
+static void emit_missing(struct jit *j, const struct missing *m)
+{
+    land(j, m->site);
+    if (m->offset >= 0 && m->offset < 4096) {
+        set_pc(j, m->offset, RAX);
+        mov_imm(j, RSI, address(m->site));
+        jump_to(j, j->link);
+    } else {
+        rm(j, true, LOAD, RAX, RBX, CPU(fetch_va));
+        rm(j, true, LEA, RAX, RAX, m->offset);
+        jump_to(j, j->lookup);
+    }
 }
 
 static struct detour *new_detour(struct jit *j, uint32_t op)
@@ -1613,7 +1648,6 @@ static enum effect classify(uint32_t insn)
 static void branch(struct jit *j, uint32_t insn, uint32_t op)
 {
     int target = (int)here(j), next = target + 4, cc;
-    uint8_t *taken;
 
     if ((insn & 0x7c000000) == 0x14000000) {            /* B, BL */
         target += (int)sext(bits(insn, 25, 0), 26) * 4;
@@ -1624,7 +1658,7 @@ static void branch(struct jit *j, uint32_t insn, uint32_t op)
             rm(j, true, LEA, link, link, next);
         }
         flush(j, 0xffff, false);
-        go_to(j, target);
+        go_to(j, ALWAYS, target);
         return;
     }
     if ((insn & 0xff000000) == 0x54000000) {            /* B.cond */
@@ -1700,13 +1734,11 @@ static void branch(struct jit *j, uint32_t insn, uint32_t op)
         return;
     }
     if (cc == ALWAYS || cc == NEVER) {
-        go_to(j, cc == ALWAYS ? target : next);
+        go_to(j, ALWAYS, cc == ALWAYS ? target : next);
         return;
     }
-    taken = jump(j, cc);
-    go_to(j, next);
-    land(j, taken);
-    go_to(j, target);
+    go_to(j, cc, target);
+    go_to(j, ALWAYS, next);
 }
 
 /* An early exit of the block, before it has done anything. */
@@ -1760,13 +1792,13 @@ static uint32_t translate(struct jit *j, struct cpu *cpu, unsigned offset)
     unsigned n = 0, count, stales;
     enum effect last = PLAIN;
     bool vectors = false;
-    uint8_t *entry, *stale[3], *lines, *budget, *no_vectors = NULL;
+    uint8_t *entry, *end, *stale[3], *lines, *budget, *no_vectors = NULL;
 
     j->cpu = cpu;
     j->page = cpu->fetch_code;
     j->offset = offset;
     j->index = 0;
-    j->ndetours = 0;
+    j->ndetours = j->nmissing = 0;
     j->dirty = j->pinned = 0;
     j->flags = NONE;
     j->sp_aligned = false;
@@ -1787,6 +1819,7 @@ static uint32_t translate(struct jit *j, struct cpu *cpu, unsigned offset)
     j->p = (uint8_t *)(((uintptr_t)j->p + 15) & ~15ull);
     j->data = (uint8_t *)(((uintptr_t)j->data + 15) & ~15ull);
     entry = j->p;
+    j->entry = address(entry);
     rm(j, false, LOAD, RAX, RBX, CPU(lines));
     rm(j, false, 0x3b, RAX, RBX, CPU(jit_lines));
     lines = jump(j, CC_NE);
@@ -1797,8 +1830,6 @@ static uint32_t translate(struct jit *j, struct cpu *cpu, unsigned offset)
         cmp_byte(j, CPU(jit_vectors), 0);
         no_vectors = jump(j, CC_E);
     }
-    /* A loop to its own beginning can jump there directly. */
-    j->page->block[offset / 4] = address(entry);
 
     for (; j->index < n; j->index++) {
         uint32_t insn = insns[j->index];
@@ -1840,9 +1871,13 @@ static uint32_t translate(struct jit *j, struct cpu *cpu, unsigned offset)
     }
     if (last == PLAIN) {
         flush(j, 0xffff, true);
-        go_to(j, (int)(offset + 4 * n));
+        go_to(j, ALWAYS, (int)(offset + 4 * n));
     }
 
+    end = j->p;
+    j->p = j->cold;
+    for (unsigned i = 0; i < j->nmissing; i++)
+        emit_missing(j, &j->missing[i]);
     for (unsigned i = 0; i < j->ndetours; i++)
         emit_detour(j, &j->detours[i], count);
     emit_exit(j, lines, JIT_AGAIN, 0);
@@ -1855,44 +1890,71 @@ static uint32_t translate(struct jit *j, struct cpu *cpu, unsigned offset)
     mov_imm(j, RSI, address(entry));
     set_pc(j, (int)offset, RAX);
     jump_to(j, j->stale);
+    j->cold = j->p;
+    j->p = end;
+    __atomic_store_n(&j->page->block[offset / 4], address(entry), __ATOMIC_RELEASE);
     return address(entry);
 }
 
 /* ---- Finding blocks; called by translated code ---- */
 
-static void throw_away(struct jit *j)
+static bool has_room(const struct jit *j)
 {
-    j->p = j->start;
-    j->data = j->base + CODE_SIZE;
-    j->npages = 0;
-    j->generation++;
-    memset(j->hash, 0, sizeof(j->hash));
-    for (unsigned c = 0; c < j->ncpus; c++) {
-        struct cpu *cpu = j->cpus[c];
+    return j->p + BLOCK_ROOM <= j->base + CODE_SIZE && j->cold + BLOCK_ROOM <= j->base + CODE_SIZE + COLD_SIZE &&
+           j->data + BLOCK_ROOM <= j->base + CODE_SIZE + COLD_SIZE + DATA_SIZE;
+}
 
-        for (unsigned i = 0; i < NUM_IDX; i++)
-            for (unsigned k = 0; k < TLB_SIZE; k++)
-                cpu->tlb[i][k].code = NULL;
-        cpu->fetch_va = TLB_INVALID;
+/* Throw everything away. Cores notice by the generation; this one is not running translations. */
+static void make_room(struct jit *j)
+{
+    if (__atomic_exchange_n(&j->closing, true, __ATOMIC_SEQ_CST))
+        return;                                         /* another one is doing it */
+    /* They come out soon, as they only run a limited number of instructions at a time. */
+    for (unsigned i = 0; i < j->ncpus; i++)
+        while (__atomic_load_n(&j->cpus[i]->in_jit, __ATOMIC_SEQ_CST))
+            sched_yield();
+    pthread_mutex_lock(&j->lock);
+    if (j->full) {
+        j->p = j->start;
+        j->cold = j->base + CODE_SIZE;
+        j->data = j->cold + COLD_SIZE;
+        j->npages = 0;
+        memset(j->hash, 0, sizeof(j->hash));
+        __atomic_store_n(&j->generation, j->generation + 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&j->full, false, __ATOMIC_SEQ_CST);
     }
+    pthread_mutex_unlock(&j->lock);
+    __atomic_store_n(&j->closing, false, __ATOMIC_SEQ_CST);
+}
+
+static struct jit_page *find_page(struct jit_page *const *bucket, const uint8_t *host)
+{
+    struct jit_page *p = __atomic_load_n(bucket, __ATOMIC_ACQUIRE);
+
+    while (p && p->host != host)
+        p = p->next;
+    return p;
 }
 
 struct jit_page *jit_page(struct jit *j, const uint8_t *host)
 {
     uintptr_t n = (uintptr_t)host >> 12;
-    struct jit_page **bucket = &j->hash[(n ^ n >> 12) % HASH_SIZE], *p;
+    struct jit_page **bucket = &j->hash[(n ^ n >> 12) % HASH_SIZE], *p = find_page(bucket, host);
 
-    for (p = *bucket; p; p = p->next)
-        if (p->host == host)
-            return p;
-    if (j->npages == MAX_PAGES)
-        throw_away(j);
-    p = &j->pages[j->npages++];
-    memset(p->block, 0, sizeof(p->block));
-    p->host = host;
-    p->ops = fast_page(host);
-    p->next = *bucket;
-    *bucket = p;
+    if (p)
+        return p;
+    pthread_mutex_lock(&j->lock);
+    p = find_page(bucket, host);
+    if (!p && j->npages == MAX_PAGES) {
+        __atomic_store_n(&j->full, true, __ATOMIC_SEQ_CST);
+    } else if (!p) {
+        p = &j->pages[j->npages++];
+        memset(p->block, 0, sizeof(p->block));
+        p->host = host;
+        p->next = *bucket;
+        __atomic_store_n(bucket, p, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&j->lock);
     return p;
 }
 
@@ -1901,9 +1963,12 @@ static uint32_t find_block(struct cpu *cpu)
 {
     struct jit *j = cpu->jit;
     unsigned offset = cpu->pc & 0xffc;
+    uint32_t block;
 
     /* The interpreter takes the exceptions. */
     if ((cpu->pc & ~0xffcull) != cpu->fetch_va && !cpu_fetch_page(cpu))
+        return address(j->leave_step);
+    if (!cpu->fetch_code)
         return address(j->leave_step);
     if (cpu->btype) {
         uint32_t insn;
@@ -1915,24 +1980,28 @@ static uint32_t find_block(struct cpu *cpu)
         cpu->landing_left = cpu->jit_left;
         cpu->btype = 0;
     }
-    if (cpu->fetch_code->block[offset / 4])
-        return cpu->fetch_code->block[offset / 4];
-    if (j->p + BLOCK_ROOM > j->base + CODE_SIZE || j->data + BLOCK_ROOM > j->base + CODE_SIZE + DATA_SIZE) {
-        throw_away(j);
-        if (!cpu_fetch_page(cpu))
-            return address(j->leave_step);
+    block = get_block(cpu->fetch_code, offset);
+    if (block)
+        return block;
+    pthread_mutex_lock(&j->lock);
+    block = get_block(cpu->fetch_code, offset);
+    if (!block && has_room(j)) {
+        block = translate(j, cpu, offset);
+    } else if (!block) {
+        __atomic_store_n(&j->full, true, __ATOMIC_SEQ_CST);
+        block = address(j->leave_step);
     }
-    return translate(j, cpu, offset);
+    pthread_mutex_unlock(&j->lock);
+    return block;
 }
 
 /* The same for a jump in translated code, which will go there directly from now on. */
 static uint32_t link_block(struct cpu *cpu, uint8_t *site)
 {
-    unsigned generation = cpu->jit->generation;
     uint32_t block = find_block(cpu);
 
-    if (generation == cpu->jit->generation && block != address(cpu->jit->leave_step))
-        set_target(site, (const uint8_t *)(uintptr_t)block);
+    if (block != address(cpu->jit->leave_step))
+        __atomic_store_n((uint32_t *)(void *)site, block - address(site + 4), __ATOMIC_RELEASE);
     return block;
 }
 
@@ -1940,15 +2009,17 @@ static uint32_t link_block(struct cpu *cpu, uint8_t *site)
 static uint32_t replace_block(struct cpu *cpu, uint8_t *old)
 {
     struct jit *j = cpu->jit;
-    unsigned generation = j->generation;
-    uint32_t *block = &cpu->fetch_code->block[cpu->pc / 4 % 1024], new;
+    uint32_t *block = &cpu->fetch_code->block[cpu->pc / 4 % 1024], expected = address(old), new;
 
-    if (*block == address(old))
-        *block = 0;
+    __atomic_compare_exchange_n(block, &expected, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     new = find_block(cpu);
-    if (generation == j->generation && new != address(j->leave_step)) {
-        old[0] = 0xe9;
-        set_target(old + 1, (const uint8_t *)(uintptr_t)new);
+    if (new != address(j->leave_step) && new != address(old)) {
+        uint64_t start;
+
+        /* Its first instruction is longer than this jump, so nobody is in between. */
+        memcpy(&start, old, 8);
+        start = (start & ~0xffffffffffull) | (uint64_t)(new - address(old + 5)) << 8 | 0xe9;
+        __atomic_store_n((uint64_t *)(void *)old, start, __ATOMIC_RELEASE);
     }
     return new;
 }
@@ -1984,8 +2055,6 @@ static void emit_lookup(struct jit *j, bool indirect)
     rm(j, true, MOV, R13, RBX, CPU(fetch_host));
     rx(j, true, LOAD, RDX, R12, RDX, 0, TLB(page) + 8);
     rm(j, true, MOV, RDX, RBX, CPU(fetch_flags));
-    rm(j, true, LOAD, RDX, RSI, (int)offsetof(struct jit_page, ops));
-    rm(j, true, MOV, RDX, RBX, CPU(fetch_ops));
     land(j, same);
     alu_imm(j, false, AND, RAX, 0xffc);
     if (indirect) {
@@ -2105,7 +2174,7 @@ struct jit *jit_new(void)
     if (!j)
         return NULL;
     /* Low addresses, so that they fit into the constants of instructions. */
-    j->base = mmap(NULL, CODE_SIZE + DATA_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
+    j->base = mmap(NULL, CODE_SIZE + COLD_SIZE + DATA_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT | MAP_NORESERVE, -1, 0);
     j->pages = mmap(NULL, MAX_PAGES * sizeof(*j->pages), PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -2113,8 +2182,12 @@ struct jit *jit_new(void)
         jit_free(j);
         return NULL;
     }
+    madvise(j->base, CODE_SIZE, MADV_HUGEPAGE);
+    pthread_mutex_init(&j->lock, NULL);
+    j->generation = 1;
     j->p = j->base;
-    j->data = j->base + CODE_SIZE;
+    j->cold = j->base + CODE_SIZE;
+    j->data = j->cold + COLD_SIZE;
     emit_shared(j);
     j->start = j->p;
     return j;
@@ -2125,7 +2198,7 @@ void jit_free(struct jit *j)
     if (!j)
         return;
     if (j->base != MAP_FAILED)
-        munmap(j->base, CODE_SIZE + DATA_SIZE);
+        munmap(j->base, CODE_SIZE + COLD_SIZE + DATA_SIZE);
     if (j->pages != MAP_FAILED)
         munmap(j->pages, MAX_PAGES * sizeof(*j->pages));
     free(j);
@@ -2141,14 +2214,37 @@ void jit_add(struct jit *j, struct cpu *cpu)
 unsigned jit_run(struct cpu *cpu)
 {
     struct jit *j = cpu->jit;
-    uint32_t block = find_block(cpu);
     unsigned (*enter)(struct cpu *, struct tlb_entry *, uintptr_t);
+    unsigned reason = JIT_STEP, leaf = 0, leaf2 = 0;
+    uint32_t block;
 
-    if (block == address(j->leave_step))
-        return JIT_STEP;
+    /* Either this sees that it has to keep out, or make_room() sees that it is in. */
+    for (;;) {
+        __atomic_store_n(&cpu->in_jit, true, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&j->closing, __ATOMIC_SEQ_CST) && !__atomic_load_n(&j->full, __ATOMIC_SEQ_CST))
+            break;
+        __atomic_store_n(&cpu->in_jit, false, __ATOMIC_SEQ_CST);
+        make_room(j);
+        sched_yield();
+    }
+    if (cpu->jit_generation != j->generation) {
+        for (unsigned i = 0; i < NUM_IDX; i++)
+            for (unsigned k = 0; k < TLB_SIZE; k++)
+                cpu->tlb[i][k].code = NULL;
+        cpu->fetch_va = TLB_INVALID;
+        cpu->jit_generation = j->generation;
+        __asm__ volatile("cpuid" : "+a"(leaf), "+c"(leaf2) : : "ebx", "edx", "memory");    /* forget fetched code */
+    }
     memcpy(&enter, &j->enter, sizeof(enter));
     cpu->jit_vectors = vectors_ready(cpu) && !(cpu->sctlr[cpu->el ? cpu->el : 1] >> 1 & 1);
-    return enter(cpu, cpu->tlb[cpu->idx], block);
+    block = find_block(cpu);
+    if (block != address(j->leave_step))
+        reason = enter(cpu, cpu->tlb[cpu->idx], block);
+    /* Translated code does not keep this up to date. */
+    if (cpu->fetch_va != TLB_INVALID)
+        cpu->fetch_ops = fast_page(cpu->fetch_host);
+    __atomic_store_n(&cpu->in_jit, false, __ATOMIC_RELEASE);
+    return reason;
 }
 
 #endif

@@ -428,7 +428,7 @@ bool cpu_fetch_page(struct cpu *cpu)
         return false;
     }
     if (cpu->jit)
-        cpu->fetch_code = e->code = jit_page(cpu->jit, e->host);    /* may drop the window */
+        cpu->fetch_code = e->code = jit_page(cpu->jit, e->host);
     cpu->fetch_va = cpu->pc & ~0xfffull;
     cpu->fetch_host = e->host;
     cpu->fetch_ops = fast_page(e->host);

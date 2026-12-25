@@ -86,7 +86,8 @@ BOOTCONFIG = {
 # Compiling all shaders that might be needed before the first picture takes many minutes here.
 PROPERTIES = {
     "force_debuggable": b"",
-    "adb_debug.prop": b"service.sf.prime_shader_cache=0\n",
+    "adb_debug.prop": b"service.sf.prime_shader_cache=0\n"
+                      b"ro.vendor.disable_rename_eth0=1\n",      # Android uses the network card as Ethernet
 }
 
 # What to add for the Pixel 11's device tree. This kernel uses a device after freeing it

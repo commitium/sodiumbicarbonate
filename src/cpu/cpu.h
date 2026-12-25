@@ -151,6 +151,8 @@ struct cpu {
     unsigned landing_btype;         /* BTYPE after the last indirect branch, */
     int landing_left;               /* and jit_left then */
     bool jit_vectors;               /* vectors_ready(), and nothing checks alignment */
+    bool jit_fp;                    /* the host's floating point rounds the same way */
+    unsigned jit_csr;               /* room for the host's MXCSR */
 
     bool waiting;               /* in WFI */
     bool powered_down;          /* by a PSCI suspend; resumes as follows */
@@ -221,6 +223,8 @@ struct cpu {
 
     /* From here on, other cores' threads take part, and a reset changes nothing. */
     struct jit *jit;            /* NULL to interpret everything */
+    bool in_jit;                /* may be using translations */
+    unsigned jit_generation;    /* the one that pointers to translations are from */
     unsigned lines;             /* pending interrupts: enum cpu_line */
     bool asleep;                /* its thread is not running guest code */
     pthread_cond_t wake;

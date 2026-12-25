@@ -19,9 +19,9 @@ struct jit_page;
 
 struct jit *jit_new(void);
 void jit_free(struct jit *j);
-/* A core that will run this code, in the thread that owns it. */
+/* A core that will run this code. Any number of threads may, after this. */
 void jit_add(struct jit *j, struct cpu *cpu);
-/* The translations of a page of RAM. */
+/* The translations of a page of RAM. NULL if there is no room, until jit_run() makes some. */
 struct jit_page *jit_page(struct jit *j, const uint8_t *host);
 /*
  * Run translated code from the PC, up to cpu->jit_left instructions, of which there is

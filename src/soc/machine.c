@@ -412,10 +412,7 @@ static void *run_core(void *opaque)
 {
     struct cpu *c = opaque;
     struct machine *m = c->m;
-    struct jit *jit = m->interpret ? NULL : jit_new();
 
-    if (jit)
-        jit_add(jit, c);
     while (!__atomic_load_n(&m->stop, __ATOMIC_RELAXED)) {
         enum step_result res;
         unsigned n;
@@ -446,7 +443,6 @@ static void *run_core(void *opaque)
     }
     /* Whoever waits for this core's TLB must not do so for ever. */
     __atomic_store_n(&c->asleep, true, __ATOMIC_SEQ_CST);
-    jit_free(jit);
     return NULL;
 }
 
@@ -472,13 +468,11 @@ enum step_result machine_run(struct machine *m, uint64_t limit)
 
     m->limit = limit;
     m->input = true;
-    if (m->threaded)
-        return run_threads(m);
     if (!m->interpret)
         jit = jit_new();
     for (unsigned i = 0; jit && i < m->ncpus; i++)
         jit_add(jit, &m->cpus[i]);
-    res = run_in_turns(m);
+    res = m->threaded ? run_threads(m) : run_in_turns(m);
     jit_free(jit);
     return res;
 }

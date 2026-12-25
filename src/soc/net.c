@@ -174,7 +174,7 @@ bool net_init(struct net *n, struct pci *pci)
          */
         execlp("passt", "passt", "--foreground", "--quiet", "--fd", number, "--ipv4-only",
                "--address", "10.0.2.15", "--netmask", "24", "--gateway", "10.0.2.2", "--no-map-gw",
-               "--dns", "10.0.2.3", "--dns-forward", "10.0.2.3", "--mtu", "1500",
+               "--dns-forward", "10.0.2.3", "--mtu", "1500",       /* to the server of resolv.conf */
                "--tcp-ports", "none", "--udp-ports", "none", (char *)NULL);
         if (write(ready[1], "x", 1) < 0)
             _exit(126);
