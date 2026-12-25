@@ -21,6 +21,11 @@ case " $* " in
                 strw-post str ldadd strh jump-el0-again; do
           for v in x2 esr2 far2 hpfar esr1 far1 spsr1; do echo "$op.$v"; done
       done; echo checksum; echo tables; } > "$tmp/names"
+    # Whatever follows is changed descriptors: address, old value, new value.
+    n=$(($(wc -l < "$tmp/names") + 1))
+    for f in a b; do tail -n +$n "$tmp/$f" | paste -d' ' - - - > "$tmp/$f.pte"; head -n $((n - 1)) "$tmp/$f" > "$tmp/$f.val"; done
+    mv "$tmp/a.val" "$tmp/a"; mv "$tmp/b.val" "$tmp/b"
+    diff "$tmp/a.pte" "$tmp/b.pte" || true
     paste -d' ' "$tmp/names" "$tmp/a" "$tmp/b" | awk '$2 != $3' | head -"${SHOW:-40}"
     exit;;
 esac

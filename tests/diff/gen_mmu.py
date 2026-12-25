@@ -85,7 +85,8 @@ class Stage1:
                 table = old & ones(48) & ~ones(self.gran)
                 continue
             if level == stop:
-                self.t.mem[slot] = r.getrandbits(64) & ~1 | (level == 3 and r.random() < 0.3)
+                # Invalid, or the reserved encoding of level 3.
+                self.t.mem[slot] = r.getrandbits(64) & ~3 | r.choice([0, 2, int(level == 3)])
                 break
             if level == leaf:
                 self.t.mem[slot] = self.leaf(target & ~ones(shift), level)
@@ -102,7 +103,7 @@ class Stage1:
         return va
 
 
-def stage2(r, t):
+def stage2(r, t, fwb):
     """Identity map with random attributes on the fill and table pages."""
     def block(pa, kind=1):
         return pa | 1 << 10 | 3 << 6 | 0xf << 2 | 3 << 8 | kind
@@ -122,7 +123,7 @@ def stage2(r, t):
                 if base == TABLES and pa & 0xffff == 0 and r.random() < bad:
                     d &= ~(r.choice([1, 1 << 10, 1 << 6, 1 << 7]))
                 elif base == FILL and r.random() < 0.6:
-                    d = pa | (0 if r.random() < 0.08 else 3) | r.choice([15, 15, 15, 5, 0, 1]) << 2
+                    d = pa | (0 if r.random() < 0.08 else 3) | r.choice([15, 15, 15, 5, 0, 0 if fwb else 1]) << 2
                     d |= r.choice([0, 1, 2, 3, 3, 3]) << 6 | r.getrandbits(2) << 8
                     d |= (r.random() < 0.85) << 10 | (r.random() < 0.4) << 51
                     d |= r.choice([0, 0, 0, 1, 2, 3]) << 53
@@ -150,7 +151,8 @@ def main():
         gran = r.choice([12, 12, 12, 14, 16])
         tsz = r.choice([16, 16, 25, 25, 32, r.randrange(16, 40)])
         ips = r.choice([5, 5, 5, 2, 0])
-        vttbr = stage2(r, t) if s2 else 0
+        fwb = r.getrandbits(1)
+        vttbr = stage2(r, t, fwb) if s2 else 0
         ha = r.getrandbits(1)
         hd = ha & r.getrandbits(1)
         s1 = Stage1(r, t, gran, tsz, ips, hd)
@@ -168,14 +170,17 @@ def main():
             tcr |= tsz | {12: 0, 16: 1, 14: 2}[gran] << 14 | 25 << 16 | 2 << 30
             tcr |= (r.random() < 0.05) << 7
             ttbr0, ttbr1 = s1.root, fixed
-        mair = [r.choice([0x00, 0x04, 0x0c, 0x44, 0xff, 0xbb, 0x4f, 0xf4]) for _ in range(8)]
+        # QEMU gets Device-GRE combined with stage 2 Non-cacheable wrong, and
+        # with FWB, a stage 2 Device type weaker than that of stage 1.
+        gre = 0x04 if s2 else 0x0c
+        mair = [r.choice([0x00, 0x04, gre, 0x44, 0xff, 0xbb, 0x4f, 0xf4]) for _ in range(8)]
         mair[1] = 0xff
         sctlr = 0x30d00800 | 1 << 2 | 1 << 12 | 1 | (r.random() < 0.25) << 19
         sctlr |= (r.random() < 0.15) << 1                       # A: alignment checks
         vtcr = 25 | 1 << 6 | 1 << 8 | 1 << 10 | 3 << 12 | 5 << 16 | 1 << 31
         vha = r.getrandbits(1)
         vtcr |= vha << 21 | (vha & r.getrandbits(1)) << 22
-        hcr = 1 << 31 | int(s2) | r.getrandbits(1) << 46
+        hcr = 1 << 31 | int(s2) | fwb << 46
         probes = []
         for _ in range(args.probes):
             va = s1.add()

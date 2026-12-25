@@ -55,11 +55,10 @@ if(Python3_FOUND AND QEMU_SYSTEM)
               --count ${G6_ISA_COUNT} --seed ${seed})
   endforeach()
 
-  # Random page tables, stage 1 only.
-  foreach(seed 1 2 3 4)
+  # Random page tables, with and without stage 2.
+  foreach(seed 1 2 3 4 5 6)
     add_test(NAME mmu${seed}_vs_qemu
-      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/mmu.sh $<TARGET_FILE:g6emu>
-              --stage2 0 --seed ${seed})
+      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/mmu.sh $<TARGET_FILE:g6emu> --seed ${seed})
   endforeach()
 
   set(G6_RANDOM_SEEDS 20 CACHE STRING "number of random differential tests")

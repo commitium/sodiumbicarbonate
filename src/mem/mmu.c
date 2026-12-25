@@ -98,7 +98,7 @@ static void combine_attrs(const struct cpu *cpu, struct walk *w, uint64_t desc)
 static bool walk_stage2(struct cpu *cpu, uint64_t ipa, enum access acc, bool user,
                         struct walk *w)
 {
-    uint64_t vtcr = cpu->vtcr, table, desc, *p;
+    uint64_t vtcr = cpu->vtcr, table, desc, *p, set_dirty = 0;
     unsigned t0sz = vtcr & 0x3f, tg = vtcr >> 14 & 3, sl0 = vtcr >> 6 & 3;
     unsigned gran = tg == 0 ? 12 : tg == 1 ? 16 : 14, stride = gran - 3;
     unsigned bits_in = 64 - t0sz, ps = pa_bits(vtcr >> 16 & 7), shift, xn;
@@ -142,20 +142,15 @@ static bool walk_stage2(struct cpu *cpu, uint64_t ipa, enum access acc, bool use
         cpu->fault.fsc = FSC_ADDR_SIZE + (unsigned)level;
         return false;
     }
-    if (!(desc >> 10 & 1)) {
-        if (!(vtcr >> 21 & 1)) {
-            cpu->fault.fsc = FSC_ACCESS + (unsigned)level;
-            return false;
-        }
-        if (!w->probe)
-            *p |= 1ull << 10;
+    if (!(desc >> 10 & 1) && !(vtcr >> 21 & 1)) {
+        cpu->fault.fsc = FSC_ACCESS + (unsigned)level;
+        return false;
     }
     w->lg_size = shift;
     w->r = desc >> 6 & 1;
     w->w = desc >> 7 & 1;
     if (!w->w && (vtcr >> 22 & 1) && (desc >> 51 & 1) && acc == ACC_WRITE) {
-        if (!w->probe)
-            *p |= 1ull << 7;        /* hardware dirty state */
+        set_dirty = 1ull << 7;
         w->w = true;
     }
     xn = desc >> 53 & 3;            /* XN[1:0] with FEAT_XNX */
@@ -169,6 +164,8 @@ static bool walk_stage2(struct cpu *cpu, uint64_t ipa, enum access acc, bool use
         cpu->fault.fsc = FSC_PERMISSION + (unsigned)level;
         return false;
     }
+    if (!w->probe)
+        *p |= 1ull << 10 | set_dirty;       /* accessed, and maybe dirty */
     cpu->fault.stage2 = false;
     return true;
 }
@@ -181,7 +178,8 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
     uint64_t tcr = cpu->tcr[el], table, desc, *p, top;
     bool epd, hpd, ha, hd, tbi, s2 = stage2_enabled(cpu, idx);
     bool table_ro = false, table_nouser = false, table_xn = false, table_pxn = false;
-    bool uxn, pxn, user_ok, priv_w;
+    bool uxn, pxn, user_ok, priv_w, set_af, set_dirty;
+    uint64_t entry_ipa;
     int level;
 
     if (upper) {
@@ -234,9 +232,9 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
         uint64_t addr;
 
         shift = gran + stride * (unsigned)(3 - level);
-        addr = table + ((va >> shift) & ones(stride)) * 8;
+        addr = entry_ipa = table + ((va >> shift) & ones(stride)) * 8;
         if (s2) {
-            struct walk w2 = { .probe = w->probe };
+            struct walk w2 = { 0 };
             struct mem_fault saved = cpu->fault;
 
             cpu->fault.s1ptw = true;
@@ -323,9 +321,20 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
     }
     if (w->probe)
         return true;
-    if (!(desc >> 10 & 1))
+    set_af = !(desc >> 10 & 1);
+    set_dirty = w->clean && acc == ACC_WRITE;
+    if (s2 && (set_af || set_dirty)) {
+        struct walk w2 = { 0 };             /* the update is a write */
+        struct mem_fault saved = cpu->fault;
+
+        cpu->fault.s1ptw = true;
+        if (!walk_stage2(cpu, entry_ipa, ACC_WRITE, false, &w2))
+            return false;
+        cpu->fault = saved;
+    }
+    if (set_af)
         *p |= 1ull << 10;
-    if (w->clean && acc == ACC_WRITE) {
+    if (set_dirty) {
         *p &= ~(1ull << 7);             /* record the page as dirty */
         w->clean = false;
     }

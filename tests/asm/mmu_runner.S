@@ -157,6 +157,24 @@ config_done:
     mov     x0, x22
     mov     w1, #28
     bl      put_hex
+    .if     DUMP                    /* list the descriptors that changed */
+    add     x23, x19, #96
+1:  ldr     x1, [x19, #64]
+    cmp     x23, x1
+    b.hs    3f
+    ldp     x24, x25, [x23], #16
+    ldr     x26, [x24]
+    cmp     x25, x26
+    b.eq    1b
+    mov     x0, x24
+    bl      put_hex16
+    mov     x0, x25
+    bl      put_hex16
+    mov     x0, x26
+    bl      put_hex16
+    b       1b
+3:
+    .endif
     mov     x19, x20
     b       next_config
 
