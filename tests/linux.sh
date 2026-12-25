@@ -1,10 +1,10 @@
 #!/bin/sh
 # Boot Linux to a shell on all cores, run commands there and check the results.
-# Usage: linux.sh G6EMU DIR REGS [PIXEL_DIR KVM]
-# DIR is as written by tools/build-linux.sh, REGS is the program guest/regs.S.
-# PIXEL_DIR is as written by tools/get-pixel-kernel.sh; its kernel is used if given.
-# KVM is the program guest/kvm.c, which runs a virtual machine there.
-emu=$1 dir=$2 regs=$3 pixel=${4:-} kvm=${5:-}
+# Usage: linux.sh G6EMU DIR PROGRAMS [PIXEL_DIR]
+# DIR is as written by tools/build-linux.sh. PROGRAMS is where the built Linux
+# programs of tests/guest are. PIXEL_DIR is as written by tools/get-pixel-kernel.sh;
+# its kernel is used if given, at EL2 so that guest/kvm.c can run a virtual machine.
+emu=$1 dir=$2 programs=$3 pixel=${4:-}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 # Work whose output must equal the host's.
@@ -17,8 +17,7 @@ seq 1 20000 | gzip -c | gunzip -c | sort -n -r | head -n 2 | tr '\n' ' '; echo
 WORK
 mkdir "$tmp/tmp" "$tmp/root"
 # The kernel accepts several archives in a row.
-cp "$regs" "$tmp/root/regs"
-[ -z "$kvm" ] || cp "$kvm" "$tmp/root/kvm"
+cp "$programs/regs" "$programs/mte_user" "$programs/kvm" "$tmp/root/"
 (cd "$tmp/root" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) | cat "$dir/initramfs.gz" - > "$tmp/initramfs"
 sed "s,/tmp/,$tmp/tmp/,g" "$tmp/work" > "$tmp/host"
 LC_ALL=C sh "$tmp/host" > "$tmp/expected" 2>/dev/null
@@ -29,6 +28,7 @@ LC_ALL=C sh "$tmp/host" > "$tmp/expected" 2>/dev/null
     cat <<'EXTRA'
 echo END
 /regs
+/mte_user
 echo "cores $(nproc)"
 echo "C1-Ultra $(grep -c 'CPU part.*0xd8c' /proc/cpuinfo), C1-Pro $(grep -c 'CPU part.*0xd8b' /proc/cpuinfo)"
 a=$(cut -d. -f1 /proc/uptime); sleep 3; b=$(cut -d. -f1 /proc/uptime); echo "slept $((b - a))"
@@ -60,6 +60,7 @@ check() { grep -qE "$1" "$tmp/log" || { echo "missing: $1"; ok=false; }; }
 check '^cores 7$'
 check '^C1-Ultra 1, C1-Pro 6$'
 check '^registers fine$'
+check '^memory tagging works$'
 check '^slept [34]$'
 check 'reboot: Power down'
 [ -z "$pixel" ] || { check '^board google,mbu$'; check '^Protected nVHE'

@@ -105,18 +105,22 @@ add_custom_command(
   COMMAND ${AARCH64_CC} -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -nostdlib
           -static -o kvm ${CMAKE_CURRENT_SOURCE_DIR}/guest/kvm.c
   DEPENDS guest/kvm.c VERBATIM)
-add_custom_target(regs_program ALL DEPENDS regs kvm)
+add_custom_command(
+  OUTPUT mte_user
+  COMMAND ${AARCH64_CC} -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -nostdlib
+          -static -o mte_user ${CMAKE_CURRENT_SOURCE_DIR}/guest/mte_user.c
+  DEPENDS guest/mte_user.c VERBATIM)
+add_custom_target(linux_programs ALL DEPENDS regs kvm mte_user)
 if(EXISTS ${G6_LINUX_DIR}/Image)
   add_test(NAME linux COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
-           ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR}/regs)
+           ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 else()
   message(STATUS "No Linux image in ${G6_LINUX_DIR}: the boot test is left out")
 endif()
 set(G6_PIXEL_DIR ${CMAKE_SOURCE_DIR}/images/pixel CACHE PATH "output of tools/get-pixel-kernel.sh")
 if(EXISTS ${G6_LINUX_DIR}/Image AND EXISTS ${G6_PIXEL_DIR}/Image)
   add_test(NAME pixel_linux COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
-           ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR}/regs ${G6_PIXEL_DIR}
-           ${CMAKE_CURRENT_BINARY_DIR}/kvm)
+           ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR} ${G6_PIXEL_DIR})
 else()
   message(STATUS "No Pixel kernel in ${G6_PIXEL_DIR}: its boot test is left out")
 endif()
