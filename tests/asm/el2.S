@@ -28,4 +28,14 @@
     msr     elr_el2, x2
     eret
 1:  nop
+    .irp    hcr, 0, 1 << 4
+    case    0x349, \hcr, irq=1             /* EL2h with interrupts unmasked */
+    nop
+    nop
+    hvc     #0
+    case    0x348, \hcr, irq=1
+    nop
+    nop
+    hvc     #0
+    .endr
     end_cases

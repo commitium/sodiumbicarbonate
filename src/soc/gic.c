@@ -29,24 +29,35 @@ static bool routed_here(const struct gic *gic, const struct gic_irq *i, unsigned
     return (i->route & 0xff00ffffffull) == (gic->m->cpus[cpu].mpidr & 0xff00ffffffull);
 }
 
-/* Highest-priority pending interrupt of one group, ignoring masks. */
-static unsigned best(struct gic *gic, unsigned cpu, bool group1, unsigned *priority)
+/* The highest-priority pending interrupt of the enabled groups. */
+static unsigned best(struct gic *gic, unsigned cpu, bool *group1, unsigned *priority)
 {
     unsigned id = SPURIOUS;
 
     *priority = 0x100;
-    if (!(gic->ctlr & (group1 ? CTLR_GRP1 : CTLR_GRP0)))
-        return id;
+    *group1 = false;
     for (unsigned n = 0; n < GIC_NIRQS; n++) {
         const struct gic_irq *i = irq_at(gic, cpu, n);
 
-        if (!i->enabled || i->active || i->group1 != group1 || !pending(i) ||
-            i->priority >= *priority || (n >= 32 && !routed_here(gic, i, cpu)))
+        if (!i->enabled || i->active || !pending(i) || i->priority >= *priority ||
+            !(gic->ctlr & (i->group1 ? CTLR_GRP1 : CTLR_GRP0)) ||
+            (n >= 32 && !routed_here(gic, i, cpu)))
             continue;
         *priority = i->priority;
+        *group1 = i->group1;
         id = n;
     }
     return id;
+}
+
+/* The same, if it is in the given group and the core has that group enabled. */
+static unsigned best_of_group(struct gic *gic, unsigned cpu, bool group1, unsigned *priority)
+{
+    bool found;
+    unsigned id = best(gic, cpu, &found, priority);
+
+    return found == group1 && (group1 ? gic->cpu[cpu].grpen1 : gic->cpu[cpu].grpen0) ? id
+                                                                                     : SPURIOUS;
 }
 
 static unsigned running_priority(const struct gic_cpu *c)
@@ -65,18 +76,23 @@ static unsigned group_priority(const struct gic_cpu *c, unsigned priority, bool 
 
 static bool can_signal(const struct gic_cpu *c, unsigned priority, bool group1)
 {
-    return priority < c->pmr && group_priority(c, priority, group1) < running_priority(c);
+    unsigned running = running_priority(c);
+
+    /* Both sides lose the subpriority bits of the new interrupt's group. */
+    return priority < c->pmr &&
+           (running == 0xff ||
+            group_priority(c, priority, group1) < group_priority(c, running, group1));
 }
 
 static void update_cpu(struct gic *gic, unsigned cpu)
 {
     struct gic_cpu *c = &gic->cpu[cpu];
-    unsigned p0, p1;
-    bool have0 = best(gic, cpu, false, &p0) != SPURIOUS && c->grpen0 && can_signal(c, p0, false);
-    bool have1 = best(gic, cpu, true, &p1) != SPURIOUS && c->grpen1 && can_signal(c, p1, true);
+    unsigned priority;
+    bool group1, signal = best(gic, cpu, &group1, &priority) != SPURIOUS &&
+                          (group1 ? c->grpen1 : c->grpen0) && can_signal(c, priority, group1);
 
-    gic->m->cpus[cpu].fiq_line = have0 && (!have1 || p0 <= p1);
-    gic->m->cpus[cpu].irq_line = have1 && (!have0 || p1 < p0);
+    gic->m->cpus[cpu].fiq_line = signal && !group1;
+    gic->m->cpus[cpu].irq_line = signal && group1;
 }
 
 static void update(struct gic *gic)
@@ -332,10 +348,10 @@ struct device gic_redist_device(struct gic *gic, uint64_t base, unsigned ncpus)
 static uint64_t acknowledge(struct gic *gic, unsigned cpu, bool group1)
 {
     struct gic_cpu *c = &gic->cpu[cpu];
-    unsigned priority, id = best(gic, cpu, group1, &priority);
+    unsigned priority, id = best_of_group(gic, cpu, group1, &priority);
     struct gic_irq *i;
 
-    if (id == SPURIOUS || !(group1 ? c->grpen1 : c->grpen0) || !can_signal(c, priority, group1))
+    if (id == SPURIOUS || !can_signal(c, priority, group1))
         return SPURIOUS;
     i = irq_at(gic, cpu, id);
     i->active = true;
@@ -397,8 +413,8 @@ bool gic_cpu_read(struct cpu *cpu, unsigned key, uint64_t *v)
     case SR(3, 0, 4, 6, 0): *v = c->pmr; break;                             /* PMR */
     case SR(3, 0, 12, 8, 0): *v = acknowledge(gic, self, false); break;     /* IAR0 */
     case SR(3, 0, 12, 12, 0): *v = acknowledge(gic, self, true); break;     /* IAR1 */
-    case SR(3, 0, 12, 8, 2): *v = best(gic, self, false, &priority); break; /* HPPIR0 */
-    case SR(3, 0, 12, 12, 2): *v = best(gic, self, true, &priority); break; /* HPPIR1 */
+    case SR(3, 0, 12, 8, 2): *v = best_of_group(gic, self, false, &priority); break; /* HPPIR0 */
+    case SR(3, 0, 12, 12, 2): *v = best_of_group(gic, self, true, &priority); break; /* HPPIR1 */
     case SR(3, 0, 12, 8, 3): *v = c->bpr0; break;
     case SR(3, 0, 12, 12, 3): *v = c->bpr1; break;
     case SR(3, 0, 12, 8, 4): *v = c->apr0; break;

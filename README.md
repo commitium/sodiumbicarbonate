@@ -3,12 +3,12 @@
 An AArch64 emulator written from scratch in C, working towards Google's
 Tensor G6 (Pixel 11). See [plan.md](plan.md) for the milestones.
 
-**Status: M3, with M4 and M5 in progress.** All A64 integer, atomic,
+**Status: M4, with M5 in progress.** All A64 integer, atomic,
 floating-point and Advanced SIMD instructions up to the Armv8.8/9.3 baseline
 are implemented, except pointer authentication, memory tagging, SVE, SME, SM3
 and SM4. Exception levels EL0 to EL3 and both stages of the MMU are
-tested against QEMU too. A GICv3, timers and multiple cores are in place and
-boot a Linux kernel, but their own tests are not written yet.
+tested against QEMU too, as are the GICv3 (without LPIs), timers, PSCI and
+seven cores running together. It boots a Linux kernel to a shell.
 
 The memory map is a placeholder that matches QEMU's `virt` board, not the real
 chip. Core counts and clocks come from press coverage and leaks.

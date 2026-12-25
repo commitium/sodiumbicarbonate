@@ -35,9 +35,9 @@
 cases:
     .text
 
-    .macro  case spsr, hcr=0, cptr2=0x33ff, cnthctl=3, scr=SCR, cptr3=0
+    .macro  case spsr, hcr=0, cptr2=0x33ff, cnthctl=3, scr=SCR, cptr3=0, irq=0
     .section .cases, "a"
-    .quad   9f, \spsr, \hcr | RW, \cptr2, \cnthctl, \scr, \cptr3, 0
+    .quad   9f, \spsr, \hcr | RW, \cptr2, \cnthctl, \scr, \cptr3, \irq
     .text
     .balign 8
 9:
@@ -78,6 +78,7 @@ main:
     ldr     x0, =0x30c50830
     msr     sctlr_el2, x0
     .endif
+    bl      prepare_irq
     ldr     x0, =cases
     ldr     x1, =saved
     str     x0, [x1]
@@ -92,6 +93,14 @@ next_case:
     ldp     x0, x1, [x20]
     msrt    elr, x0
     msrt    spsr, x1
+    ldr     x0, [x20, #56]          /* pend the interrupt or not */
+    ldr     x1, =0x08000204
+    ldr     x2, =0x08000284
+    cmp     x0, #0
+    csel    x1, x1, x2, ne
+    mov     w0, #0x100
+    str     w0, [x1]
+    dsb     sy
     ldp     x0, x1, [x20, #16]
     msr     hcr_el2, x0
     msr     cptr_el2, x1
@@ -157,6 +166,36 @@ report:                             /* x29 = vector offset */
     ldr     x0, =saved
     str     x20, [x0]
     b       next_case
+
+/* Prepare a shared Group 1 interrupt, which cases with irq=1 make pending. */
+prepare_irq:
+    mov     x0, #7
+    msr     s3_4_c12_c9_5, x0       /* ICC_SRE_EL2 */
+    .if     TOP == 3
+    msr     s3_6_c12_c12_5, x0      /* ICC_SRE_EL3 */
+    .endif
+    isb
+    msr     s3_0_c12_c12_5, x0      /* ICC_SRE_EL1 */
+    ldr     x1, =0x08000000         /* distributor */
+    mov     w0, #0x37
+    str     w0, [x1]
+    ldr     x0, =0x080a0000         /* redistributor: wake it */
+    str     wzr, [x0, #0x14]
+1:  ldr     w2, [x0, #0x14]
+    tbnz    w2, #2, 1b
+    mov     w0, #0x100              /* interrupt 40 */
+    str     w0, [x1, #0x84]
+    mrs     x2, mpidr_el1
+    and     x2, x2, #0xffffff
+    ldr     x3, =0x6140
+    str     x2, [x1, x3]
+    str     w0, [x1, #0x104]
+    mov     x0, #0xf8
+    msr     s3_0_c4_c6_0, x0        /* ICC_PMR_EL1 */
+    mov     x0, #1
+    msr     s3_0_c12_c12_7, x0      /* ICC_IGRPEN1_EL1 */
+    isb
+    ret
 
 put_relative:
     cbz     x0, puthex
@@ -289,6 +328,22 @@ top_vectors:
     each    1 << 54, tlbi vmalle1is
     each    1 << 54, tlbi vmalle1
     each    1 << 55, tlbi vmalle1os
+
+    /* Interrupt routing: HCR_EL2.IMO and TGE, against PSTATE.I. */
+    .irp    hcr, 0, 1 << 4, 1 << 3, 1 << 27
+    .irp    spsr, 0x3c0, 0x340, 0x380
+    case    \spsr, \hcr, irq=1
+    nop
+    svc     #0
+    .endr
+    .endr
+    .irp    hcr, 0, 1 << 4, 1 << 3
+    .irp    spsr, 0x3c5, 0x345, 0x385, 0x344
+    case    \spsr, \hcr, irq=1
+    nop
+    svc     #0
+    .endr
+    .endr
 
     .macro  cptr_cases spsr
     case    \spsr, 0, 0x33ff | 1 << 10

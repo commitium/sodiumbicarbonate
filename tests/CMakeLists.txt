@@ -25,17 +25,22 @@ function(guest_program name source)
   add_custom_target(${name} ALL DEPENDS ${name}.elf)
 endfunction()
 
-# An optional second argument gives the exception level to start at.
+# The optional second argument is the exception level to start at,
+# and a third the number of cores.
 function(guest_test name)
   set(level ${ARGV1})
   if(NOT level)
     set(level 1)
   endif()
-  add_test(NAME ${name} COMMAND g6emu -e ${level} ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
+  set(cores ${ARGV2})
+  if(NOT cores)
+    set(cores 1)
+  endif()
+  add_test(NAME ${name} COMMAND g6emu -e ${level} -s ${cores} ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
   if(QEMU_SYSTEM)
     add_test(NAME ${name}_vs_qemu
       COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/run.sh $<TARGET_FILE:g6emu>
-              ${QEMU_SYSTEM} ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf ${level})
+              ${QEMU_SYSTEM} ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf ${level} ${cores})
   endif()
 endfunction()
 
@@ -52,6 +57,28 @@ foreach(level 2 3)
   guest_program(el${level} ${ASM_DIR}/el${level}.S)
   guest_test(el${level} ${level})
 endforeach()
+
+# Bare-metal C programs.
+function(guest_c_program name source)
+  set(guest_dir ${CMAKE_CURRENT_SOURCE_DIR}/guest)
+  add_custom_command(
+    OUTPUT ${name}.elf
+    COMMAND ${AARCH64_CC} -O2 -Wall -Wextra -Werror -march=armv8.1-a -ffreestanding
+            -mgeneral-regs-only -fno-stack-protector -nostdlib -static -no-pie
+            -Wl,--build-id=none,--no-warn-rwx-segments ${ARGN}
+            -T ${ASM_DIR}/link.ld -o ${name}.elf ${guest_dir}/start.S ${guest_dir}/${source}
+    DEPENDS guest/start.S guest/guest.h guest/${source} ${ASM_DIR}/link.ld
+    VERBATIM)
+  add_custom_target(${name} ALL DEPENDS ${name}.elf)
+endfunction()
+
+foreach(seed 1 2 3 4)
+  guest_c_program(gic${seed} gic_fuzz.c -DSEED=${seed})
+  guest_test(gic${seed})
+endforeach()
+
+guest_c_program(multicore multicore.c)
+guest_test(multicore 1 7)
 
 guest_program(known ${ASM_DIR}/known.S)
 add_test(NAME known COMMAND sh -c

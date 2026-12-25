@@ -628,6 +628,10 @@ static enum step_result wait_event(struct cpu *cpu, unsigned ti, unsigned rt)
     unsigned target = 0;
     bool wfe = ti & 1;
 
+    if (!wfe && cpu_irq_pending(cpu)) {     /* completes at once, without trapping */
+        cpu->pc += 4;
+        return STEP_OK;
+    }
     if (cpu->el == 0 && !(cpu->sctlr[1] & (wfe ? SCTLR_NTWE : SCTLR_NTWI)))
         target = 1;
     else if (cpu->el < 2 && cpu->m->start_el >= 2 && (cpu->hcr & (wfe ? HCR_TWE : HCR_TWI)))
@@ -645,7 +649,7 @@ static enum step_result wait_event(struct cpu *cpu, unsigned ti, unsigned rt)
      * does WFIT, whose timeout would otherwise need its own wake-up.
      */
     (void)rt;
-    if (ti == 0 && !cpu_irq_pending(cpu))
+    if (ti == 0)
         cpu->waiting = true;
     else
         cpu->yield = true;
