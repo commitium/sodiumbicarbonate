@@ -494,7 +494,7 @@ static unsigned gic_trap(const struct cpu *cpu, unsigned key)
     if (key >> 11 != 0x18 || cpu->el == 3 ||
         ((key >> 7 & 15) != 12 && key != SR(3, 0, 4, 6, 0)) || (key >> 3 & 15) < 6)
         return 0;
-    if (cpu->el == 1 && cpu->m->start_el >= 2) {
+    if (cpu->el == 1 && cpu->m->start_el >= 2 && !cpu->secure) {
         if (gic_hyp_traps(&cpu->m->gic, cpu->index, key) ||
             (sgi && (cpu->hcr & (HCR_IMO | HCR_FMO))))
             return 2;
@@ -546,7 +546,7 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
         return sysreg_trap(cpu, insn, 0);
     }
     if (key == SR(3, 7, 14, 2, 0) || key == SR(3, 7, 14, 2, 1) || key == SR(3, 7, 14, 2, 2))
-        if (cpu->el < 3)
+        if (cpu->el < 3 && !(cpu->secure && cpu->el == 1))
             return STEP_UNDEF;
     if (fp_control_trap(cpu, key))
         return sysreg_trap(cpu, insn, fp_control_trap(cpu, key));
@@ -698,10 +698,11 @@ static void tlb_invalidate(struct cpu *cpu, unsigned key, uint64_t arg)
     }
 }
 
-/* Data cache operations only need to report faults. */
+/* Data cache operations only need to report faults. Only programs need permission to clean. */
 static enum step_result cache_op(struct cpu *cpu, uint64_t va, bool write)
 {
-    if (!mmu_lookup(cpu, va, write ? ACC_WRITE : ACC_READ, cpu->idx)) {
+    if (!mmu_lookup(cpu, va, write ? ACC_WRITE : ACC_READ, cpu->idx) &&
+        (write || !cpu->el || cpu->fault.stage2 || (cpu->fault.fsc & ~3u) != FSC_PERMISSION)) {
         cpu->fault.cache_op = true;
         return STEP_FAULT;
     }

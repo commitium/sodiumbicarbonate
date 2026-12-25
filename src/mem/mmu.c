@@ -744,6 +744,7 @@ bool mem_load_slow(struct cpu *cpu, uint64_t va, unsigned size, void *out, enum 
         unsigned n = size - i < 8 ? size : 8;
 
         machine_lock(cpu->m);
+        cpu->bus->secure = cpu->secure;
         done = bus_read(cpu->bus, ((uint64_t)e->frame << 12) + off + i, n, &v);
         machine_unlock(cpu->m);
         if (!done)
@@ -793,6 +794,7 @@ bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
 
         memcpy(&v, (const uint8_t *)in + i, n);
         machine_lock(cpu->m);
+        cpu->bus->secure = cpu->secure;
         done = bus_write(cpu->bus, ((uint64_t)e->frame << 12) + off + i, n, v);
         machine_unlock(cpu->m);
         if (!done)

@@ -121,6 +121,12 @@ void machine_update_timers(struct cpu *cpu);
 /* Handle a firmware call; the result goes to x0. */
 enum step_result psci_call(struct cpu *cpu);
 
+/*
+ * Take a core's power away until an interrupt, after which it starts at entry. False if there
+ * is one already.
+ */
+bool psci_power_down(struct cpu *cpu, uint64_t entry, uint64_t context);
+
 /* Power a core up at entry, with context in x0. */
 void psci_start(struct cpu *cpu, uint64_t entry, uint64_t context);
 

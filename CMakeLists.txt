@@ -24,7 +24,10 @@ add_library(g6core STATIC
   src/soc/vnc.c
   src/soc/gic.c
   src/soc/gicv.c
+  src/soc/ffa.c
   src/soc/psci.c
+  src/soc/secure.c
+  src/soc/trusty.c
   src/soc/frequencies.c
   src/soc/thermal.c
   src/soc/gia.c

@@ -110,6 +110,7 @@ enum cpu_line {
     LINE_VF = 16, LINE_VI = 32, LINE_VSE = 64,
     LINE_STEP = 128,        /* not an interrupt: software step may be on */
     LINE_FLUSH = 256,       /* nor this: another core's TLB maintenance is waiting */
+    LINE_SECURE = 512,      /* an interrupt for the secure world, which this core is not in */
 };
 
 /* Translation contexts with separate TLBs. */
@@ -171,6 +172,8 @@ struct cpu {
     union vreg za[MAX_VL], zt0;         /* rows of the matrix, and the lookup table */
     struct fp_state fp;     /* FPSR flags and decoded FPCR */
     uint32_t fpcr;
+
+    bool secure;            /* in the secure world: see trusty.h */
 
     /* PSTATE */
     unsigned el;

@@ -26,6 +26,7 @@ void psci_start(struct cpu *cpu, uint64_t entry, uint64_t context)
     cpu_reset(cpu, cpu->m, cpu->index, entry, cpu->m->start_el);
     gic_cpu_reset(&cpu->m->gic, cpu->index);
     cpu->x[0] = context;
+    trusty_power_up(cpu);
 }
 
 static struct cpu *find_cpu(struct machine *m, uint64_t affinity)
@@ -55,6 +56,18 @@ static int64_t cpu_on(struct machine *m, uint64_t affinity, uint64_t entry, uint
     return PSCI_SUCCESS;
 }
 
+bool psci_power_down(struct cpu *cpu, uint64_t entry, uint64_t context)
+{
+    if (gic_wake_request(&cpu->m->gic, cpu->index))
+        return false;
+    cpu->waiting = cpu->powered_down = true;
+    cpu->resume_entry = entry;
+    cpu->resume_context = context;
+    /* The core's timers stop as well. */
+    cpu->cntv_ctl = cpu->cntp_ctl = cpu->cnthp_ctl = cpu->cntps_ctl = 0;
+    return true;
+}
+
 /*
  * The power state is in the "extended" format on the Pixel, where bit 30 asks
  * for power-down, and in the original one elsewhere, where bit 16 does.
@@ -63,15 +76,10 @@ static int64_t cpu_suspend(struct cpu *cpu, uint64_t state, uint64_t entry, uint
 {
     bool down = state >> (cpu->m->board->firmware_smc ? 30 : 16) & 1;
 
-    if (!down) {
+    if (down)
+        psci_power_down(cpu, entry, context);
+    else
         cpu->waiting = !cpu_irq_pending(cpu);
-    } else if (!gic_wake_request(&cpu->m->gic, cpu->index)) {
-        cpu->waiting = cpu->powered_down = true;
-        cpu->resume_entry = entry;
-        /* The core's timers stop as well. */
-        cpu->cntv_ctl = cpu->cntp_ctl = cpu->cnthp_ctl = cpu->cntps_ctl = 0;
-        cpu->resume_context = context;
-    }
     return PSCI_SUCCESS;
 }
 
@@ -106,6 +114,8 @@ static enum step_result firmware_call(struct cpu *cpu)
     int64_t result = PSCI_NOT_SUPPORTED;
 
     cpu->pc += 4;
+    if (m->extras.storage && trusty_call(cpu))
+        return STEP_OK;
     switch (function) {
     case PSCI_VERSION: case SMCCC_VERSION:
         result = 0x10001;               /* 1.1 */
@@ -114,10 +124,14 @@ static enum step_result firmware_call(struct cpu *cpu)
         result = cpu_on(m, cpu->x[1], cpu->x[2], cpu->x[3]);
         break;
     case CPU_OFF:
+        if (m->extras.storage && trusty_power_down(cpu, false))
+            return STEP_OK;
         cpu->online = false;
         cpu->yield = true;
         return STEP_OK;
     case CPU_SUSPEND_32: case CPU_SUSPEND_32 | CALL_64:
+        if (m->extras.storage && (cpu->x[1] >> 30 & 1) && trusty_power_down(cpu, true))
+            return STEP_OK;
         result = cpu_suspend(cpu, cpu->x[1], cpu->x[2], cpu->x[3]);
         break;
     case AFFINITY_INFO_32: case AFFINITY_INFO_32 | CALL_64: {

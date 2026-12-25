@@ -185,6 +185,7 @@ int main(int argc, char **argv)
     }
 
     m.cpus[0].pc = entry;
+    trusty_power_up(&m.cpus[0]);
     m.cpus[0].online = true;
     res = machine_run(&m, limit);
     fflush(stdout);

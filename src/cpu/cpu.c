@@ -10,6 +10,7 @@
 #include "cpu/simd.h"
 #include "mem/mmu.h"
 #include "soc/machine.h"
+#include "soc/trusty.h"
 
 void cpu_pstate_changed(struct cpu *cpu)
 {
@@ -293,7 +294,7 @@ static unsigned virtual_lines(const struct cpu *cpu)
 
 bool cpu_irq_pending(const struct cpu *cpu)
 {
-    return cpu->lines && ((cpu->lines & (LINE_IRQ | LINE_FIQ)) || virtual_lines(cpu));
+    return cpu->lines && ((cpu->lines & (LINE_IRQ | LINE_FIQ | LINE_SECURE)) || virtual_lines(cpu));
 }
 
 /* Deliver a pending interrupt if it is not masked. */
@@ -570,6 +571,8 @@ enum step_result cpu_run(struct cpu *cpu, unsigned n, unsigned *executed)
         if (__builtin_expect(lines, 0)) {
             if (lines & LINE_FLUSH)
                 mmu_serve_flush(cpu);
+            if (lines & LINE_SECURE)
+                trusty_interrupt(cpu);
             take_interrupt(cpu);
             lines &= ~(unsigned)LINE_FLUSH;
         }

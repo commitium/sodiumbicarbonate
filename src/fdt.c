@@ -364,8 +364,12 @@ size_t fdt_patch(const struct machine *m, const uint8_t *in, size_t len, uint8_t
                 w = ELSEWHERE;          /* everything the console needs is there */
             if (w == MEMORY) {
                 uint64_t low = m->bus.gap ? m->bus.gap : m->bus.ram_size, high = m->bus.ram_base + m->bus.gap_end;
+                uint64_t rest = m->bus.ram_size - low, top = TRUSTY_BASE - m->bus.ram_base;
+
+                if (m->extras.storage && low > top)
+                    low = top;          /* what follows is the secure world's */
                 uint32_t cells[8] = { HI(m->bus.ram_base), LO(m->bus.ram_base), HI(low), LO(low),
-                                      HI(high), LO(high), HI(m->bus.ram_size - low), LO(m->bus.ram_size - low) };
+                                      HI(high), LO(high), HI(rest), LO(rest) };
 
                 prop_cells(&b, "reg", cells, m->bus.gap ? 8 : 4);
             } else if (w == CHOSEN) {

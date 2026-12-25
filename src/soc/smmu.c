@@ -11,7 +11,7 @@ enum {
     CMDQ_BASE = 0x90, CMDQ_PROD = 0x98, CMDQ_CONS = 0x9c,
     EVENTQ_BASE = 0xa0, EVENTQ_IRQ_CFG0 = 0xb0, EVENTQ_IRQ_CFG1 = 0xb8,
     PRIQ_BASE = 0xc0, PRIQ_IRQ_CFG0 = 0xd0, PRIQ_IRQ_CFG1 = 0xd8,
-    PAGE1 = 0x10000,
+    SECURE_BANK = 0x8000, SECURE_BANK_END = 0x9000, SECURE_INIT = 0x3c, PAGE1 = 0x10000,
 };
 enum { COMMANDS, EVENTS, REQUESTS };            /* the queues */
 enum { CR0_SMMUEN = 1, CR0_EVENTQEN = 4, CR0_CMDQEN = 8 };
@@ -29,6 +29,7 @@ enum { GBPA_ABORT = 1 << 20 };
                     1u << 4 | 2u << 2 | 1u << 1 | 1u << 0)
 /* Attributes can be overridden, queues of 2^19, 20 bits of substream and 24 of stream. */
 #define IDR1_VALUE (1u << 27 | 1u << 26 | 19u << 21 | 19u << 16 | 20u << 6 | 24u)
+#define SECURE_IDR1_VALUE (1u << 31 | 24u)      /* there is secure state; as many streams */
 #define IDR3_VALUE (1u << 10)                   /* invalidation of ranges */
 #define IDR5_VALUE (7u << 4 | 2u)               /* all page sizes, 40-bit addresses */
 #define IIDR_VALUE (0x487u << 20 | 1u << 16 | 1u << 12 | 0x43b)     /* MMU-700 r1p1 */
@@ -438,7 +439,17 @@ static bool smmu_read(void *opaque, uint64_t offset, unsigned size, uint64_t *va
     const uint64_t *wide;
     const uint32_t *index;
 
-    (void)size;
+    if (offset >= SECURE_BANK && offset < SECURE_BANK_END) {
+        *value = 0;
+        offset -= SECURE_BANK;
+        if (!s->bus->secure || !s->secure)
+            return true;
+        if (offset == IDR1)
+            *value = SECURE_IDR1_VALUE;
+        else if (offset >= CR0 && offset != SECURE_INIT)
+            return smmu_read(s->secure, offset, size, value);
+        return true;                            /* what was to be initialized, is */
+    }
     if (offset >= PAGE1 + EVENTQ_BASE && offset < PAGE1 + 0x100)
         offset -= PAGE1;
     if ((wide = wide_register(s, offset)) != NULL) {
@@ -473,6 +484,8 @@ static bool smmu_write(void *opaque, uint64_t offset, unsigned size, uint64_t va
     uint32_t v = (uint32_t)value, *index;
     uint64_t *wide;
 
+    if (offset >= SECURE_BANK && offset < SECURE_BANK_END)
+        return !s->bus->secure || !s->secure || smmu_write(s->secure, offset - SECURE_BANK, size, value);
     if (offset >= PAGE1 + EVENTQ_BASE && offset < PAGE1 + 0x100)
         offset -= PAGE1;
     if ((wide = wide_register(s, offset)) != NULL) {
@@ -509,6 +522,8 @@ static bool smmu_write(void *opaque, uint64_t offset, unsigned size, uint64_t va
 struct device smmu_device(struct smmu *s, struct bus *bus, uint64_t base)
 {
     s->bus = bus;
+    if (s->secure)
+        s->secure->bus = bus;
     return (struct device){ .name = "smmu", .base = base, .size = SMMU_SIZE, .opaque = s,
                             .read = smmu_read, .write = smmu_write };
 }

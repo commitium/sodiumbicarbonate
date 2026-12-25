@@ -26,6 +26,7 @@ struct bus {
     struct device devices[BUS_MAX_DEVICES];     /* by address */
     unsigned ndevices;
     struct device fallback;     /* for addresses in its range that no other device has */
+    bool secure;                /* the access is from the secure world; for devices to look at */
 };
 
 /* What is more than first_part of the RAM is at second_base, unless that is 0. */

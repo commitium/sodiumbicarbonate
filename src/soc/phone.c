@@ -95,7 +95,8 @@ static bool group_read(void *opaque, uint64_t offset, unsigned size, uint64_t *v
     const struct mailbox_group *g = opaque;
 
     (void)size;
-    *value = offset == 4 ? 3 << 24                      /* the version */
+    *value = offset == 0 ? 0x4d4241                     /* "MBA" */
+           : offset == 4 ? 3 << 24                      /* the version */
            : offset >= 0x10 && offset / 4 - 4 < sizeof(g->words) / 4 ? g->words[offset / 4 - 4] : 0;
     return true;
 }
@@ -235,6 +236,7 @@ static bool add_smmus(struct phone *p)
             continue;
         s->events = named_interrupt(p, i, "eventq");
         s->errors = named_interrupt(p, i, "gerror");
+        s->secure = allocate(p, sizeof(*s));
         p->smmus[i] = s;
         d = smmu_device(s, &p->m->bus, base);
         if (!add(p, &d))
@@ -399,7 +401,7 @@ static bool add_storage(struct phone *p)
     }
     p->cpm.written = power_written;
     p->cpm.owner = p;
-    return true;
+    return trusty_init(&p->trusty, p->m, p->ufs.file);
 }
 
 uint64_t phone_tick(struct phone *p)
@@ -429,6 +431,7 @@ void phone_free(struct phone *p)
 {
     cpm_free(&p->cpm);
     ufs_free(&p->ufs);
+    trusty_free(&p->trusty);
     tree_free(&p->tree);
     for (unsigned i = 0; i < p->nmemory; i++)
         free(p->memory[i]);

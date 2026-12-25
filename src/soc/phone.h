@@ -13,6 +13,7 @@
 #include "soc/spmi.h"
 #include "soc/sst.h"
 #include "soc/thermal.h"
+#include "soc/trusty.h"
 #include "soc/ufs.h"
 #include "tree.h"
 
@@ -33,6 +34,7 @@ struct phone {
     struct sst sst;
     struct frequencies frequencies;
     struct ufs ufs;
+    struct trusty trusty;
     unsigned ufs_power;                 /* the power manager's file for it */
     void **memory;                      /* what the devices are in */
     unsigned nmemory;

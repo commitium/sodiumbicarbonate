@@ -19,6 +19,11 @@ struct smmu {
     uint32_t prod[3], cons[3];
     uint64_t msi[3][2];                 /* kept, but interrupts go by wire */
     struct line events, errors;
+    /*
+     * The secure world's registers, if any. They can be set up like the others, but no
+     * device here makes secure accesses.
+     */
+    struct smmu *secure;
 };
 
 struct device smmu_device(struct smmu *s, struct bus *bus, uint64_t base);

@@ -12,6 +12,21 @@ static struct gic_irq *irq_at(struct gic *gic, unsigned cpu, unsigned id)
     return id < 32 ? &gic->cpu[cpu].irq[id] : &gic->spi[id];
 }
 
+static bool is_secure(const struct gic_irq *i)
+{
+    return i->modifier && !i->group1;
+}
+
+static struct gic_interface *interface(struct gic *gic, unsigned cpu, bool secure)
+{
+    return &gic->cpu[cpu].worlds[secure];
+}
+
+static struct gic_interface *current(struct gic *gic, unsigned cpu)
+{
+    return interface(gic, cpu, gic->cpu[cpu].secure);
+}
+
 static bool pending(const struct gic_irq *i)
 {
     return i->latched || (i->level && !i->edge);
@@ -42,8 +57,11 @@ static void note_all(struct gic *gic)
         note(gic, id);
 }
 
-/* The highest-priority pending interrupt of the enabled groups. */
-static unsigned best(struct gic *gic, unsigned cpu, bool *group1, unsigned *priority)
+/*
+ * The highest-priority pending interrupt of the enabled groups. The secure world only uses
+ * one group, which is group 1 as far as the core's registers are concerned.
+ */
+static unsigned best(struct gic *gic, unsigned cpu, bool secure, bool *group1, unsigned *priority)
 {
     unsigned id = SPURIOUS;
 
@@ -63,11 +81,11 @@ static unsigned best(struct gic *gic, unsigned cpu, bool *group1, unsigned *prio
         }
         i = irq_at(gic, cpu, n);
         if (!i->enabled || i->active || !pending(i) || i->priority >= *priority ||
-            !(gic->ctlr & (i->group1 ? CTLR_GRP1 : CTLR_GRP0)) ||
+            is_secure(i) != secure || (!secure && !(gic->ctlr & (i->group1 ? CTLR_GRP1 : CTLR_GRP0))) ||
             (n >= 32 && !routed_here(gic, i, cpu)))
             continue;
         *priority = i->priority;
-        *group1 = i->group1;
+        *group1 = i->group1 || secure;
         id = n;
     }
     return id;
@@ -76,28 +94,28 @@ static unsigned best(struct gic *gic, unsigned cpu, bool *group1, unsigned *prio
 /* The same, if it is in the given group and the core has that group enabled. */
 static unsigned best_of_group(struct gic *gic, unsigned cpu, bool group1, unsigned *priority)
 {
+    const struct gic_interface *c = current(gic, cpu);
     bool found;
-    unsigned id = best(gic, cpu, &found, priority);
+    unsigned id = best(gic, cpu, gic->cpu[cpu].secure, &found, priority);
 
-    return found == group1 && (group1 ? gic->cpu[cpu].grpen1 : gic->cpu[cpu].grpen0) ? id
-                                                                                     : SPURIOUS;
+    return found == group1 && (group1 ? c->grpen1 : c->grpen0) ? id : SPURIOUS;
 }
 
-static unsigned running_priority(const struct gic_cpu *c)
+static unsigned running_priority(const struct gic_interface *c)
 {
     uint32_t apr = c->apr0 | c->apr1;
 
     return apr ? (unsigned)__builtin_ctz(apr) << 3 : 0xff;
 }
 
-static unsigned group_priority(const struct gic_cpu *c, unsigned priority, bool group1)
+static unsigned group_priority(const struct gic_interface *c, unsigned priority, bool group1)
 {
     unsigned shift = group1 && !c->cbpr ? c->bpr1 : c->bpr0 + 1u;
 
     return priority >> shift << shift;
 }
 
-static bool can_signal(const struct gic_cpu *c, unsigned priority, bool group1)
+static bool can_signal(const struct gic_interface *c, unsigned priority, bool group1)
 {
     unsigned running = running_priority(c);
 
@@ -107,17 +125,31 @@ static bool can_signal(const struct gic_cpu *c, unsigned priority, bool group1)
             group_priority(c, priority, group1) < group_priority(c, running, group1));
 }
 
+/* Does this world have an interrupt for the core? *any: or would, if its interface let it. */
+static bool signals(struct gic *gic, unsigned cpu, bool secure, bool *group1, bool *any)
+{
+    const struct gic_interface *c = interface(gic, cpu, secure);
+    unsigned priority;
+
+    if (best(gic, cpu, secure, group1, &priority) == SPURIOUS)
+        return false;
+    *any = true;
+    return (*group1 ? c->grpen1 : c->grpen0) && can_signal(c, priority, *group1);
+}
+
 static void update_cpu(struct gic *gic, unsigned cpu)
 {
-    struct gic_cpu *c = &gic->cpu[cpu];
-    unsigned priority;
-    bool group1, signal = best(gic, cpu, &group1, &priority) != SPURIOUS &&
-                          (group1 ? c->grpen1 : c->grpen0) && can_signal(c, priority, group1);
+    struct cpu *core = &gic->m->cpus[cpu];
+    bool secure = gic->cpu[cpu].secure, any = false, group1, unused;
+    bool own = signals(gic, cpu, secure, &group1, &any);
+    bool other = signals(gic, cpu, !secure, &unused, &any);
 
-    cpu_set_line(&gic->m->cpus[cpu], LINE_FIQ, signal && !group1);
-    cpu_set_line(&gic->m->cpus[cpu], LINE_IRQ, signal && group1);
-    if (signal || (gic->m->cpus[cpu].powered_down && priority < 0x100))
-        machine_wake(&gic->m->cpus[cpu]);
+    /* The secure world leaves with an FIQ, and the other one is not asked. */
+    cpu_set_line(core, LINE_FIQ, (own && !group1) || (secure && other));
+    cpu_set_line(core, LINE_IRQ, own && group1);
+    cpu_set_line(core, LINE_SECURE, !secure && other);
+    if (own || other || (core->powered_down && any))
+        machine_wake(core);
 }
 
 static void update(struct gic *gic)
@@ -145,6 +177,12 @@ void gic_set_level(struct gic *gic, unsigned cpu, unsigned id, bool level)
     machine_unlock(gic->m);
 }
 
+/* May whoever is accessing the registers see this interrupt? */
+static bool visible(const struct gic *gic, const struct gic_irq *i)
+{
+    return gic->m->bus.secure || !is_secure(i);
+}
+
 /* One-bit-per-interrupt registers, selected by offset / 0x80. */
 static uint32_t read_bits(struct gic *gic, unsigned cpu, unsigned kind, unsigned first)
 {
@@ -154,6 +192,8 @@ static uint32_t read_bits(struct gic *gic, unsigned cpu, unsigned kind, unsigned
         const struct gic_irq *i = irq_at(gic, cpu, first + k);
         bool b;
 
+        if (!visible(gic, i))
+            continue;
         switch (kind) {
         case 1: b = i->group1; break;
         case 2: case 3: b = i->enabled; break;
@@ -171,6 +211,8 @@ static void write_bits(struct gic *gic, unsigned cpu, unsigned kind, unsigned fi
         struct gic_irq *i = irq_at(gic, cpu, first + k);
         bool b = v >> k & 1;
 
+        if (!visible(gic, i))
+            continue;
         if (kind == 1)
             i->group1 = b;
         if (!b)
@@ -212,7 +254,8 @@ static bool irq_registers(struct gic *gic, unsigned cpu, bool private, uint64_t 
         for (unsigned k = 0; k < size; k++) {
             unsigned id = (unsigned)(off - 0x400) + k;
 
-            if (id >= (private ? 32 : gic->nirqs) || (!private && id < 32))
+            if (id >= (private ? 32 : gic->nirqs) || (!private && id < 32) ||
+                !visible(gic, irq_at(gic, cpu, id)))
                 continue;
             if (write)
                 irq_at(gic, cpu, id)->priority = (uint8_t)(*v >> (8 * k)) & PRIORITY_MASK;
@@ -228,7 +271,8 @@ static bool irq_registers(struct gic *gic, unsigned cpu, bool private, uint64_t 
         for (unsigned k = 0; k < 16; k++) {
             unsigned id = first + k;
 
-            if (id >= (private ? 32 : gic->nirqs) || (!private && id < 32))
+            if (id >= (private ? 32 : gic->nirqs) || (!private && id < 32) ||
+                !visible(gic, irq_at(gic, cpu, id)))
                 continue;
             if (!write)
                 *v |= (uint64_t)irq_at(gic, cpu, id)->edge << (2 * k + 1);
@@ -237,9 +281,18 @@ static bool irq_registers(struct gic *gic, unsigned cpu, bool private, uint64_t 
         }
         return true;
     }
-    if (off >= 0xd00 && off < 0xd80) {          /* group modifier: unused, one state */
+    if (off >= 0xd00 && off < 0xd80) {          /* group modifier: only for the secure world */
+        first = (unsigned)(off - 0xd00) * 8;
         if (!write)
             *v = 0;
+        for (unsigned k = 0; k < 32 && gic->m->bus.secure; k++) {
+            if (first + k >= (private ? 32 : gic->nirqs) || (!private && first + k < 32))
+                continue;
+            if (write)
+                irq_at(gic, cpu, first + k)->modifier = *v >> k & 1;
+            else
+                *v |= (uint64_t)irq_at(gic, cpu, first + k)->modifier << k;
+        }
         return true;
     }
     return false;
@@ -266,12 +319,12 @@ static bool dist_access(struct gic *gic, uint64_t off, unsigned size, bool write
     if (irq_registers(gic, 0, false, off, size, write, v))
         return true;
     if (write) {
-        if (off == 0)
+        if (off == 0 && !gic->m->bus.secure)
             gic->ctlr = (*v & (CTLR_GRP0 | CTLR_GRP1)) | CTLR_ARE | CTLR_DS;
         return true;
     }
     switch (off) {
-    case 0x0000: *v = gic->ctlr; break;
+    case 0x0000: *v = gic->m->bus.secure ? 0x37 : gic->ctlr; break;     /* all groups on */
     case 0x0004:                    /* TYPER: No1N, A3V, 10-bit INTIDs, line count */
         *v = 1 << 25 | 1 << 24 | 9 << 19 | (gic->nirqs / 32 - 1);
         break;
@@ -350,18 +403,21 @@ bool gic_wake_request(struct gic *gic, unsigned cpu)
     unsigned priority;
     bool group1;
 
-    return best(gic, cpu, &group1, &priority) != SPURIOUS;
+    return best(gic, cpu, false, &group1, &priority) != SPURIOUS ||
+           best(gic, cpu, true, &group1, &priority) != SPURIOUS;
+}
+
+void gic_set_world(struct gic *gic, unsigned cpu, bool secure)
+{
+    gic->cpu[cpu].secure = secure;
+    update_cpu(gic, cpu);
 }
 
 void gic_cpu_reset(struct gic *gic, unsigned cpu)
 {
-    struct gic_cpu *c = &gic->cpu[cpu];
-
-    c->pmr = 0;
-    c->bpr0 = 2;
-    c->bpr1 = 3;
-    c->grpen0 = c->grpen1 = c->eoimode = c->cbpr = false;
-    c->apr0 = c->apr1 = 0;
+    gic->cpu[cpu].secure = false;
+    for (unsigned i = 0; i < 2; i++)
+        gic->cpu[cpu].worlds[i] = (struct gic_interface){ .bpr0 = 2, .bpr1 = 3 };
     gicv_reset(gic, cpu);
     gicv_update(gic, cpu);
     update_cpu(gic, cpu);
@@ -375,8 +431,8 @@ void gic_init(struct gic *gic, struct machine *m, unsigned nirqs)
     gic->ctlr = CTLR_ARE | CTLR_DS;
     for (unsigned i = 0; i < GIC_MAX_CPUS; i++) {
         gic->cpu[i].waker = 6;
-        gic->cpu[i].bpr0 = 2;
-        gic->cpu[i].bpr1 = 3;
+        for (unsigned w = 0; w < 2; w++)
+            gic->cpu[i].worlds[w] = (struct gic_interface){ .bpr0 = 2, .bpr1 = 3 };
         gicv_reset(gic, i);
         for (unsigned n = 0; n < 16; n++)
             gic->cpu[i].irq[n].edge = true;     /* SGIs */
@@ -401,7 +457,7 @@ struct device gic_redist_device(struct gic *gic, uint64_t base, unsigned ncpus)
 
 static uint64_t acknowledge(struct gic *gic, unsigned cpu, bool group1)
 {
-    struct gic_cpu *c = &gic->cpu[cpu];
+    struct gic_interface *c = current(gic, cpu);
     unsigned priority, id = best_of_group(gic, cpu, group1, &priority);
     struct gic_irq *i;
 
@@ -433,7 +489,7 @@ void gic_deactivate(struct gic *gic, unsigned cpu, unsigned id)
 
 static void end_of_interrupt(struct gic *gic, unsigned cpu, unsigned id, bool group1)
 {
-    struct gic_cpu *c = &gic->cpu[cpu];
+    struct gic_interface *c = current(gic, cpu);
     uint32_t *apr = group1 ? &c->apr1 : &c->apr0;
 
     /* It must be the group of the running interrupt; otherwise this is ignored. */
@@ -445,8 +501,8 @@ static void end_of_interrupt(struct gic *gic, unsigned cpu, unsigned id, bool gr
     update(gic);
 }
 
-/* ICC_SGI1R and ICC_SGI0R. */
-static void send_sgi(struct gic *gic, unsigned from, uint64_t v, bool group1)
+/* ICC_SGI1R, ICC_ASGI1R and ICC_SGI0R: only to interrupts of the group and world that they are for. */
+static void send_sgi(struct gic *gic, unsigned from, uint64_t v, bool secure, bool group1)
 {
     unsigned id = v >> 24 & 15;
     uint64_t aff = (v >> 16 & 0xff) << 8 | (v >> 32 & 0xff) << 16 | (v >> 48 & 0xff) << 32;
@@ -462,7 +518,7 @@ static void send_sgi(struct gic *gic, unsigned from, uint64_t v, bool group1)
                    !(v >> (mpidr & 0xff) & 1)) {
             continue;
         }
-        if (irq->group1 == group1)
+        if (is_secure(irq) == secure && irq->group1 == (group1 && !secure))
             irq->latched = true;
     }
     update(gic);
@@ -492,7 +548,7 @@ static bool cpu_read(struct cpu *cpu, unsigned key, uint64_t *v)
 {
     struct gic *gic = &cpu->m->gic;
     unsigned self = cpu->index, priority;
-    struct gic_cpu *c = &gic->cpu[self];
+    const struct gic_interface *c = current(gic, self);
 
     if (is_virtual(cpu, key)) {
         gicv_read(gic, self, key, v);
@@ -531,7 +587,7 @@ static bool cpu_write(struct cpu *cpu, unsigned key, uint64_t v)
 {
     struct gic *gic = &cpu->m->gic;
     unsigned self = cpu->index;
-    struct gic_cpu *c = &gic->cpu[self];
+    struct gic_interface *c = current(gic, self);
 
     if (is_virtual(cpu, key)) {
         gicv_write(gic, self, key, v);
@@ -545,9 +601,12 @@ static bool cpu_write(struct cpu *cpu, unsigned key, uint64_t v)
         if (c->eoimode)
             deactivate(gic, self, v & 0xffffff);
         break;
-    case ICC_SGI1R: send_sgi(gic, self, v, true); return true;
-    case ICC_ASGI1R: return true;       /* there is no other security state */
-    case ICC_SGI0R: send_sgi(gic, self, v, false); return true;
+    case ICC_SGI1R: send_sgi(gic, self, v, cpu->secure, true); return true;
+    case ICC_ASGI1R:                    /* for the other world */
+        if (cpu->secure)
+            send_sgi(gic, self, v, false, true);
+        return true;
+    case ICC_SGI0R: send_sgi(gic, self, v, false, false); return true;
     case ICC_BPR0: c->bpr0 = (v & 7) < 2 ? 2 : v & 7; break;
     case ICC_BPR1:
         if (!c->cbpr)

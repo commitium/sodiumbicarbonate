@@ -1,4 +1,9 @@
-/* GICv3: distributor, redistributors and CPU interfaces, without LPIs. */
+/*
+ * GICv3: distributor, redistributors and CPU interfaces, without LPIs.
+ *
+ * There is a secure state only for phones: see trusty.h. An interrupt is the secure world's
+ * if that says so, and otherwise it all looks as if there were no other state.
+ */
 #ifndef G6_GIC_H
 #define G6_GIC_H
 
@@ -20,16 +25,23 @@ struct machine;
 
 struct gic_irq {
     bool enabled, latched, level, active, edge, group1;
+    bool modifier;          /* with group1 clear: the secure world's */
     uint8_t priority;
     uint64_t route;         /* affinity, shared interrupts only */
+};
+
+/* What each world has of its own in a core's interface. */
+struct gic_interface {
+    uint8_t pmr, bpr0, bpr1;
+    bool grpen0, grpen1, eoimode, cbpr;
+    uint32_t apr0, apr1;    /* active priorities, one bit per level */
 };
 
 struct gic_cpu {
     struct gic_irq irq[32];
     uint32_t waker;
-    uint8_t pmr, bpr0, bpr1;
-    bool grpen0, grpen1, eoimode, cbpr;
-    uint32_t apr0, apr1;    /* active priorities, one bit per level */
+    bool secure;                    /* the world that the core is in */
+    struct gic_interface worlds[2]; /* by that */
     /* For virtual machines: ICH_HCR_EL2, ICH_VMCR_EL2, ICH_APnR0_EL2, ICH_LRn_EL2. */
     uint32_t hcr, vmcr, vapr[2];
     uint64_t lr[GIC_NLRS];
@@ -53,6 +65,8 @@ void gic_set_level(struct gic *gic, unsigned cpu, unsigned id, bool level);
 
 /* Is something pending for a core, whatever its interface is set to? */
 bool gic_wake_request(struct gic *gic, unsigned cpu);
+/* The core is now in this world. */
+void gic_set_world(struct gic *gic, unsigned cpu, bool secure);
 /* Forget the state of a core's interface, as when it loses power. */
 void gic_cpu_reset(struct gic *gic, unsigned cpu);
 
