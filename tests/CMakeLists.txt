@@ -76,6 +76,10 @@ foreach(seed 1 2 3 4)
   guest_c_program(gic${seed} gic_fuzz.c -DSEED=${seed})
   guest_test(gic${seed})
 endforeach()
+foreach(seed 1 2 3)
+  guest_c_program(gicv${seed} gicv_fuzz.c -DSEED=${seed})
+  guest_test(gicv${seed} 2)
+endforeach()
 
 guest_c_program(pauth pauth.c)
 guest_test(pauth)
@@ -92,7 +96,12 @@ add_custom_command(
   OUTPUT regs
   COMMAND ${AARCH64_CC} -nostdlib -static -o regs ${CMAKE_CURRENT_SOURCE_DIR}/guest/regs.S
   DEPENDS guest/regs.S VERBATIM)
-add_custom_target(regs_program ALL DEPENDS regs)
+add_custom_command(
+  OUTPUT kvm
+  COMMAND ${AARCH64_CC} -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -nostdlib
+          -static -o kvm ${CMAKE_CURRENT_SOURCE_DIR}/guest/kvm.c
+  DEPENDS guest/kvm.c VERBATIM)
+add_custom_target(regs_program ALL DEPENDS regs kvm)
 if(EXISTS ${G6_LINUX_DIR}/Image)
   add_test(NAME linux COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
            ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR}/regs)
@@ -102,7 +111,8 @@ endif()
 set(G6_PIXEL_DIR ${CMAKE_SOURCE_DIR}/images/pixel CACHE PATH "output of tools/get-pixel-kernel.sh")
 if(EXISTS ${G6_LINUX_DIR}/Image AND EXISTS ${G6_PIXEL_DIR}/Image)
   add_test(NAME pixel_linux COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
-           ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR}/regs ${G6_PIXEL_DIR})
+           ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR}/regs ${G6_PIXEL_DIR}
+           ${CMAKE_CURRENT_BINARY_DIR}/kvm)
 else()
   message(STATUS "No Pixel kernel in ${G6_PIXEL_DIR}: its boot test is left out")
 endif()

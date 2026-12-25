@@ -68,6 +68,12 @@ struct pauth_key {
     uint64_t lo, hi;
 };
 
+/* The first four are driven by the interrupt controller, the rest is HCR_EL2.{VF,VI,VSE}. */
+enum cpu_line {
+    LINE_IRQ = 1, LINE_FIQ = 2, LINE_VIRQ = 4, LINE_VFIQ = 8,
+    LINE_VF = 16, LINE_VI = 32, LINE_VSE = 64,
+};
+
 /* Translation contexts with separate TLBs. */
 enum mmu_idx { IDX_EL0, IDX_EL1, IDX_EL1_PAN, IDX_EL2, IDX_EL3, NUM_IDX };
 
@@ -82,7 +88,7 @@ struct cpu {
     const uint8_t *fetch_host;
     bool fetch_guarded;
 
-    bool irq_line, fiq_line;    /* driven by the interrupt controller */
+    unsigned lines;             /* pending interrupts: enum cpu_line */
     bool waiting;               /* in WFI */
     bool powered_down;          /* by a PSCI suspend; resumes as follows */
     uint64_t resume_entry, resume_context;
@@ -106,7 +112,7 @@ struct cpu {
     uint64_t ttbr0[4], ttbr1[4], mair[4], amair[4], afsr0[4], afsr1[4], actlr[4];
     uint64_t tpidr[4], tpidrro, contextidr[4];
     uint64_t cpacr, cptr[4], hcr, vttbr, vtcr, hpfar, mdcr[4], hstr, scr, par;
-    uint64_t vpidr, vmpidr, mdscr, osdlr, oslsr, csselr, disr;
+    uint64_t vpidr, vmpidr, mdscr, osdlr, oslsr, csselr, disr, vsesr, vdisr;
     uint64_t dbgbvr[2], dbgbcr[2], dbgwvr[2], dbgwcr[2], lor[4];
     uint64_t cntkctl, cnthctl, cntvoff, cntps_ctl, cntps_cval;
     uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval, cnthp_ctl, cnthp_cval;
@@ -137,6 +143,10 @@ enum step_result cpu_run(struct cpu *cpu, unsigned n, unsigned *executed);
 enum step_result cpu_decode_exec(struct cpu *cpu, uint32_t insn);
 
 uint32_t cpu_pack_pstate(const struct cpu *cpu);
+static inline void cpu_set_line(struct cpu *cpu, enum cpu_line line, bool on)
+{
+    cpu->lines = on ? cpu->lines | line : cpu->lines & ~(unsigned)line;
+}
 bool cpu_irq_pending(const struct cpu *cpu);    /* wakes WFI even when masked */
 
 /* a64_table.c: the generated encoding table. */

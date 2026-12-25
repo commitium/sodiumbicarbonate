@@ -112,6 +112,17 @@ static uint64_t *pauth_key_half(struct cpu *cpu, unsigned key)
 }
 
 /* Registers that simply hold a value. */
+/* Does EL1 see virtual interrupts of the type that this HCR_EL2 bit routes? */
+static bool is_virtual(const struct cpu *cpu, uint64_t hcr_bit)
+{
+    return cpu->el == 1 && cpu->m->start_el >= 2 && (cpu->hcr & hcr_bit);
+}
+
+static bool virtual_serror(const struct cpu *cpu)
+{
+    return is_virtual(cpu, HCR_AMO);
+}
+
 static uint64_t *plain_register(struct cpu *cpu, unsigned key)
 {
     unsigned el = bank_of(key);
@@ -137,7 +148,10 @@ static uint64_t *plain_register(struct cpu *cpu, unsigned key)
     case SR(3, 0, 10, 4, 2): return &cpu->lor[2];
     case SR(3, 0, 10, 4, 3): return &cpu->lor[3];
     case SR_BANKED(12, 0, 0): return &cpu->vbar[el];
-    case SR(3, 0, 12, 1, 1): return &cpu->disr;
+    case SR(3, 0, 12, 1, 1):
+        return virtual_serror(cpu) ? &cpu->vdisr : &cpu->disr;
+    case SR(3, 4, 5, 2, 3): return &cpu->vsesr;
+    case SR(3, 4, 12, 1, 1): return &cpu->vdisr;
     case SR(3, 0, 13, 0, 1): return &cpu->contextidr[1];
     case SR(3, 0, 13, 0, 4): return &cpu->tpidr[1];
     case SR(3, 4, 13, 0, 2): return &cpu->tpidr[2];
@@ -250,7 +264,14 @@ static bool read_register(struct cpu *cpu, unsigned key, uint64_t *v)
     case SR(3, 0, 5, 3, 0): *v = 0; break;                          /* ERRIDR: no records */
     case SR(3, 0, 10, 4, 7): *v = 0; break;                         /* LORID */
     case SR(3, 0, 12, 1, 0):                                        /* ISR */
-        *v = (uint64_t)cpu->irq_line << 7 | (uint64_t)cpu->fiq_line << 6;
+        *v = 0;
+        for (unsigned fiq = 0; fiq < 2; fiq++) {
+            unsigned lines = !is_virtual(cpu, fiq ? HCR_FMO : HCR_IMO) ? (fiq ? LINE_FIQ : LINE_IRQ)
+                           : fiq ? LINE_VFIQ | LINE_VF : LINE_VIRQ | LINE_VI;
+
+            *v |= (uint64_t)((cpu->lines & lines) != 0) << (7 - fiq);
+        }
+        *v |= (uint64_t)(virtual_serror(cpu) && (cpu->lines & LINE_VSE)) << 8;
         break;
     case SR(3, 3, 14, 0, 0): *v = CNTFRQ; break;
     case SR(3, 3, 14, 0, 1): *v = cpu->m->time; break;
@@ -274,6 +295,11 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
         if (*p == v)
             return true;
         *p = v;
+        if (p == &cpu->hcr) {
+            cpu_set_line(cpu, LINE_VF, v & HCR_VF);
+            cpu_set_line(cpu, LINE_VI, v & HCR_VI);
+            cpu_set_line(cpu, LINE_VSE, v & HCR_VSE);
+        }
         /* Changing the EL1 table base or ASID leaves global entries valid. */
         if (key == SR(3, 0, 2, 0, 0) || key == SR(3, 0, 2, 0, 1))
             mmu_flush_nonglobal(cpu);
@@ -425,6 +451,35 @@ static unsigned fp_control_trap(const struct cpu *cpu, unsigned key)
     return 0;
 }
 
+/* Which exception level an access to the interrupt controller traps to, or 0. */
+static unsigned gic_trap(const struct cpu *cpu, unsigned key)
+{
+    bool fiq, irq, sgi = (key & ~7u) == SR(3, 0, 12, 11, 0) && (key & 7) >= 5;
+
+    if (key >> 11 != 0x18 || cpu->el == 3 ||
+        ((key >> 7 & 15) != 12 && key != SR(3, 0, 4, 6, 0)) || (key >> 3 & 15) < 6)
+        return 0;
+    if (cpu->el == 1 && cpu->m->start_el >= 2) {
+        if (gic_hyp_traps(&cpu->m->gic, cpu->index, key) ||
+            (sgi && (cpu->hcr & (HCR_IMO | HCR_FMO))))
+            return 2;
+    }
+    if (cpu->m->start_el < 3)
+        return 0;
+    /* Registers of one group care about one interrupt type, the others about both. */
+    fiq = (key & ~7u) == SR(3, 0, 12, 8, 0) || key == SR(3, 0, 12, 12, 6);
+    irq = !fiq && ((key & ~7u) == SR(3, 0, 12, 9, 0) || (key & ~7u) == SR(3, 0, 12, 12, 0)) &&
+          key != SR(3, 0, 12, 12, 4);
+    if (key == SR(3, 0, 12, 12, 5))                 /* SRE */
+        return 0;
+    if ((fiq && !(cpu->scr & SCR_FIQ)) || (irq && !(cpu->scr & SCR_IRQ)) ||
+        (!fiq && !irq && (cpu->scr & (SCR_FIQ | SCR_IRQ)) != (SCR_FIQ | SCR_IRQ)))
+        return 0;
+    if (cpu->el == 1 && (cpu->hcr & (fiq ? HCR_FMO : irq ? HCR_IMO : HCR_FMO | HCR_IMO)))
+        return 0;                                   /* the virtual interface */
+    return 3;
+}
+
 static bool fp_register(unsigned key)
 {
     return key == SR(3, 3, 4, 4, 0) || key == SR(3, 3, 4, 4, 1);
@@ -461,6 +516,8 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
     }
     if (cpu->m->start_el >= 2 && cpu->el < 2 && (cpu->hcr & register_traps(key, read)))
         return sysreg_trap(cpu, insn, 2);
+    if (gic_trap(cpu, key))
+        return sysreg_trap(cpu, insn, gic_trap(cpu, key));
     if (cpu->m->start_el >= 2 && cpu->el < 2) {     /* physical timer traps to EL2 */
         if (key == SR(3, 3, 14, 0, 1) && !(cpu->cnthctl & 1))
             return sysreg_trap(cpu, insn, 2);
@@ -687,6 +744,12 @@ enum step_result exec_system(struct cpu *cpu, uint32_t insn)
             return wait_event(cpu, 1, 31);
         if (hint == 3)
             return wait_event(cpu, 0, 31);
+        if (hint == 16 && virtual_serror(cpu) && (cpu->lines & LINE_VSE)) {
+            /* ESB: a pending virtual SError that is masked is only recorded. */
+            cpu->vdisr = 1ull << 31 | (cpu->vsesr & 0x1ffffff);
+            cpu->hcr &= ~HCR_VSE;
+            cpu_set_line(cpu, LINE_VSE, false);
+        }
         cpu->yield = hint == 1;                         /* YIELD */
         return pauth_hint(cpu, hint);                   /* or nothing at all */
     } else if ((insn & 0xffffffc0) == 0xd5031000) {     /* WFET, WFIT */

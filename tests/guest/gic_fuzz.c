@@ -95,10 +95,10 @@ static void step(uint32_t op)
     case 20: case 21: case 22: acknowledge(true); break;
     case 23: case 24: case 25: case 26: finish(); break;
     case 27: case 28: deactivate(); break;
-    case 29:                                                /* EOImode, when idle */
+    case 29:                                                /* EOImode and CBPR, when idle */
         if (!depth) {
             eoimode = v & 1;
-            write_sysreg(s3_0_c12_c12_4, (uint64_t)eoimode << 1);
+            write_sysreg(s3_0_c12_c12_4, (uint64_t)eoimode << 1 | (v >> 1 & 1));
         }
         break;
     case 30: {                                              /* SGI to this core */

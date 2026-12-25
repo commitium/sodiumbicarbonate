@@ -1,6 +1,6 @@
 /* Start-up and vectors for the C tests. */
     .section .text.start, "ax"
-    .global _start, secondary_entry
+    .global _start, secondary_entry, exit
     .weak   secondary_main
 _start:
     ldr     x0, =stack_top

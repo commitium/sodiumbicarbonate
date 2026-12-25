@@ -12,8 +12,10 @@ and serial port is modelled.
 All A64 integer, atomic, floating-point and Advanced SIMD instructions up to the
 Armv8.8/9.3 baseline are implemented, plus pointer authentication (QARMA3) and
 BTI. Memory tagging, SVE, SME, SM3 and SM4 are missing, and the ID registers say
-so. Exception levels EL0 to EL3, both stages of the MMU, the GICv3 (without
-LPIs), timers, PSCI and multicore operation are tested against QEMU.
+so. Exception levels EL0 to EL3, both stages of the MMU, the GICv3 with its
+virtual interface (without LPIs), timers, PSCI and multicore operation are tested
+against QEMU. With `-e 2` the Pixel kernel starts like on the phone, sets up
+Android's protected hypervisor (pKVM), and can run virtual machines.
 
 There are two boards. `pixel` has the real addresses and core layout, from
 Google's GPL device tree sources. `virt` has the addresses of QEMU's board of

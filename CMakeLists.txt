@@ -14,6 +14,7 @@ add_library(g6core STATIC
   src/mem/mmu.c
   src/soc/uart.c
   src/soc/gic.c
+  src/soc/gicv.c
   src/soc/psci.c
   src/soc/machine.c
   src/soc/tensor_g6.c

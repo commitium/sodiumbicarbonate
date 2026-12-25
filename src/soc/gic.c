@@ -2,13 +2,8 @@
 
 #include <string.h>
 
+#include "soc/gic_internal.h"
 #include "soc/machine.h"
-
-#define SR(op0, op1, crn, crm, op2) \
-    ((op0) << 14 | (op1) << 11 | (crn) << 7 | (crm) << 3 | (op2))
-
-#define SPURIOUS 1023
-#define PRIORITY_MASK 0xf8      /* 32 priority levels */
 
 enum { CTLR_GRP0 = 1, CTLR_GRP1 = 2, CTLR_ARE = 1 << 4, CTLR_DS = 1 << 6 };
 
@@ -69,7 +64,7 @@ static unsigned running_priority(const struct gic_cpu *c)
 
 static unsigned group_priority(const struct gic_cpu *c, unsigned priority, bool group1)
 {
-    unsigned shift = group1 ? c->bpr1 : c->bpr0 + 1u;
+    unsigned shift = group1 && !c->cbpr ? c->bpr1 : c->bpr0 + 1u;
 
     return priority >> shift << shift;
 }
@@ -91,8 +86,8 @@ static void update_cpu(struct gic *gic, unsigned cpu)
     bool group1, signal = best(gic, cpu, &group1, &priority) != SPURIOUS &&
                           (group1 ? c->grpen1 : c->grpen0) && can_signal(c, priority, group1);
 
-    gic->m->cpus[cpu].fiq_line = signal && !group1;
-    gic->m->cpus[cpu].irq_line = signal && group1;
+    cpu_set_line(&gic->m->cpus[cpu], LINE_FIQ, signal && !group1);
+    cpu_set_line(&gic->m->cpus[cpu], LINE_IRQ, signal && group1);
 }
 
 static void update(struct gic *gic)
@@ -330,8 +325,10 @@ void gic_cpu_reset(struct gic *gic, unsigned cpu)
     c->pmr = 0;
     c->bpr0 = 2;
     c->bpr1 = 3;
-    c->grpen0 = c->grpen1 = c->eoimode = false;
+    c->grpen0 = c->grpen1 = c->eoimode = c->cbpr = false;
     c->apr0 = c->apr1 = 0;
+    gicv_reset(gic, cpu);
+    gicv_update(gic, cpu);
     update_cpu(gic, cpu);
 }
 
@@ -345,6 +342,7 @@ void gic_init(struct gic *gic, struct machine *m, unsigned nirqs)
         gic->cpu[i].waker = 6;
         gic->cpu[i].bpr0 = 2;
         gic->cpu[i].bpr1 = 3;
+        gicv_reset(gic, i);
         for (unsigned n = 0; n < 16; n++)
             gic->cpu[i].irq[n].edge = true;     /* SGIs */
     }
@@ -388,12 +386,19 @@ static void deactivate(struct gic *gic, unsigned cpu, unsigned id)
         irq_at(gic, cpu, id)->active = false;
 }
 
+void gic_deactivate(struct gic *gic, unsigned cpu, unsigned id)
+{
+    deactivate(gic, cpu, id);
+    update(gic);
+}
+
 static void end_of_interrupt(struct gic *gic, unsigned cpu, unsigned id, bool group1)
 {
     struct gic_cpu *c = &gic->cpu[cpu];
     uint32_t *apr = group1 ? &c->apr1 : &c->apr0;
 
-    if (id >= gic->nirqs)
+    /* It must be the group of the running interrupt; otherwise this is ignored. */
+    if (id >= gic->nirqs || !(*apr & (1u << running_priority(c) / 8 % 32)))
         return;
     *apr &= *apr - 1;                   /* drop the highest active priority */
     if (!c->eoimode)
@@ -424,33 +429,61 @@ static void send_sgi(struct gic *gic, unsigned from, uint64_t v, bool group1)
     update(gic);
 }
 
+/* Does this ICC_* register belong to the virtual interface at the moment? */
+static bool is_virtual(const struct cpu *cpu, unsigned key)
+{
+    bool fiq = cpu->hcr >> 3 & 1, irq = cpu->hcr >> 4 & 1;      /* FMO, IMO */
+
+    if (cpu->el != 1 || cpu->m->start_el < 2)
+        return false;
+    switch (key) {
+    case ICC_PMR: case ICC_CTLR: case ICC_DIR: case ICC_RPR:
+        return fiq || irq;
+    case ICC_IAR0: case ICC_EOIR0: case ICC_HPPIR0: case ICC_BPR0: case ICC_AP0R0:
+    case ICC_IGRPEN0:
+        return fiq;
+    case ICC_IAR1: case ICC_EOIR1: case ICC_HPPIR1: case ICC_BPR1: case ICC_AP1R0:
+    case ICC_IGRPEN1:
+        return irq;
+    }
+    return false;
+}
+
 bool gic_cpu_read(struct cpu *cpu, unsigned key, uint64_t *v)
 {
     struct gic *gic = &cpu->m->gic;
     unsigned self = cpu->index, priority;
     struct gic_cpu *c = &gic->cpu[self];
 
+    if (is_virtual(cpu, key)) {
+        gicv_read(gic, self, key, v);
+        return true;
+    }
     switch (key) {
-    case SR(3, 0, 4, 6, 0): *v = c->pmr; break;                             /* PMR */
-    case SR(3, 0, 12, 8, 0): *v = acknowledge(gic, self, false); break;     /* IAR0 */
-    case SR(3, 0, 12, 12, 0): *v = acknowledge(gic, self, true); break;     /* IAR1 */
-    case SR(3, 0, 12, 8, 2): *v = best_of_group(gic, self, false, &priority); break; /* HPPIR0 */
-    case SR(3, 0, 12, 12, 2): *v = best_of_group(gic, self, true, &priority); break; /* HPPIR1 */
-    case SR(3, 0, 12, 8, 3): *v = c->bpr0; break;
-    case SR(3, 0, 12, 12, 3): *v = c->bpr1; break;
-    case SR(3, 0, 12, 8, 4): *v = c->apr0; break;
-    case SR(3, 0, 12, 9, 0): *v = c->apr1; break;
-    case SR(3, 0, 12, 11, 3): *v = running_priority(c); break;
-    case SR(3, 0, 12, 12, 4): case SR(3, 6, 12, 12, 4):                     /* CTLR */
-        *v = 1 << 15 | 4 << 8 | (uint64_t)c->eoimode << 1;
+    case ICC_PMR: *v = c->pmr; break;
+    case ICC_IAR0: *v = acknowledge(gic, self, false); break;
+    case ICC_IAR1: *v = acknowledge(gic, self, true); break;
+    case ICC_HPPIR0: *v = best_of_group(gic, self, false, &priority); break;
+    case ICC_HPPIR1: *v = best_of_group(gic, self, true, &priority); break;
+    case ICC_BPR0: *v = c->bpr0; break;
+    case ICC_BPR1:
+        *v = !c->cbpr ? c->bpr1 : c->bpr0 == 7 ? 7 : c->bpr0 + 1u;
         break;
-    case SR(3, 0, 12, 12, 5): case SR(3, 6, 12, 12, 5): *v = 7; break;      /* SRE */
-    case SR(3, 4, 12, 9, 5): *v = 0xf; break;                               /* SRE_EL2 */
-    case SR(3, 0, 12, 12, 6): *v = c->grpen0; break;
-    case SR(3, 0, 12, 12, 7): *v = c->grpen1; break;
-    case SR(3, 6, 12, 12, 7): *v = c->grpen1 ? 3 : 0; break;
-    case SR(3, 4, 12, 11, 0): *v = 0; break;                                /* ICH_HCR */
-    default: return false;
+    case ICC_AP0R0: *v = c->apr0; break;
+    case ICC_AP1R0: *v = c->apr1; break;
+    case ICC_RPR: *v = running_priority(c); break;
+    case ICC_CTLR:
+        *v = 1 << 15 | 4 << 8 | (uint64_t)c->eoimode << 1 | c->cbpr;
+        break;
+    case ICC_CTLR_EL3:              /* the same setting for every level */
+        *v = 1 << 15 | 4 << 8 | (c->eoimode ? 0x1c : 0) | (c->cbpr ? 3 : 0);
+        break;
+    case ICC_SRE: case ICC_SRE_EL3: *v = 7; break;
+    case ICC_SRE_EL2: *v = 0xf; break;
+    case ICC_IGRPEN0: *v = c->grpen0; break;
+    case ICC_IGRPEN1: *v = c->grpen1; break;
+    case ICC_IGRPEN1_EL3: *v = c->grpen1 ? 3 : 0; break;
+    default: return cpu->m->start_el >= 2 && gic_hyp_read(gic, self, key, v);
     }
     return true;
 }
@@ -461,27 +494,41 @@ bool gic_cpu_write(struct cpu *cpu, unsigned key, uint64_t v)
     unsigned self = cpu->index;
     struct gic_cpu *c = &gic->cpu[self];
 
+    if (is_virtual(cpu, key)) {
+        gicv_write(gic, self, key, v);
+        return true;
+    }
     switch (key) {
-    case SR(3, 0, 4, 6, 0): c->pmr = v & PRIORITY_MASK; break;
-    case SR(3, 0, 12, 8, 1): end_of_interrupt(gic, self, v & 0xffffff, false); return true;
-    case SR(3, 0, 12, 12, 1): end_of_interrupt(gic, self, v & 0xffffff, true); return true;
-    case SR(3, 0, 12, 11, 1):                                               /* DIR */
+    case ICC_PMR: c->pmr = v & PRIORITY_MASK; break;
+    case ICC_EOIR0: end_of_interrupt(gic, self, v & 0xffffff, false); return true;
+    case ICC_EOIR1: end_of_interrupt(gic, self, v & 0xffffff, true); return true;
+    case ICC_DIR:
         if (c->eoimode)
             deactivate(gic, self, v & 0xffffff);
         break;
-    case SR(3, 0, 12, 11, 5): send_sgi(gic, self, v, true); return true;
-    case SR(3, 0, 12, 11, 7): send_sgi(gic, self, v, false); return true;
-    case SR(3, 0, 12, 8, 3): c->bpr0 = (v & 7) < 2 ? 2 : v & 7; break;
-    case SR(3, 0, 12, 12, 3): c->bpr1 = (v & 7) < 3 ? 3 : v & 7; break;
-    case SR(3, 0, 12, 8, 4): c->apr0 = (uint32_t)v; break;
-    case SR(3, 0, 12, 9, 0): c->apr1 = (uint32_t)v; break;
-    case SR(3, 0, 12, 12, 4): case SR(3, 6, 12, 12, 4): c->eoimode = v >> 1 & 1; break;
-    case SR(3, 0, 12, 12, 5): case SR(3, 6, 12, 12, 5): case SR(3, 4, 12, 9, 5): break;
-    case SR(3, 0, 12, 12, 6): c->grpen0 = v & 1; break;
-    case SR(3, 0, 12, 12, 7): c->grpen1 = v & 1; break;
-    case SR(3, 6, 12, 12, 7): c->grpen1 = v & 1; break;
-    case SR(3, 4, 12, 11, 0): break;
-    default: return false;
+    case ICC_SGI1R: send_sgi(gic, self, v, true); return true;
+    case ICC_ASGI1R: return true;       /* there is no other security state */
+    case ICC_SGI0R: send_sgi(gic, self, v, false); return true;
+    case ICC_BPR0: c->bpr0 = (v & 7) < 2 ? 2 : v & 7; break;
+    case ICC_BPR1:
+        if (!c->cbpr)
+            c->bpr1 = (v & 7) < 3 ? 3 : v & 7;
+        break;
+    case ICC_AP0R0: c->apr0 = (uint32_t)v; break;
+    case ICC_AP1R0: c->apr1 = (uint32_t)v; break;
+    case ICC_CTLR:
+        c->eoimode = v >> 1 & 1;
+        c->cbpr = v & 1;
+        break;
+    case ICC_CTLR_EL3:
+        c->eoimode = v >> 4 & 1;
+        c->cbpr = v >> 1 & 1;
+        break;
+    case ICC_SRE: case ICC_SRE_EL3: case ICC_SRE_EL2: break;
+    case ICC_IGRPEN0: c->grpen0 = v & 1; break;
+    case ICC_IGRPEN1: c->grpen1 = v & 1; break;
+    case ICC_IGRPEN1_EL3: c->grpen1 = v & 1; break;
+    default: return cpu->m->start_el >= 2 && gic_hyp_write(gic, self, key, v);
     }
     update_cpu(gic, self);
     return true;

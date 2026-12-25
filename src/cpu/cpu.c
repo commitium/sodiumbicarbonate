@@ -108,7 +108,7 @@ enum step_result cpu_eret(struct cpu *cpu, uint64_t target)
     return STEP_OK;
 }
 
-enum vector { VEC_SYNC = 0x000, VEC_IRQ = 0x080, VEC_FIQ = 0x100 };
+enum vector { VEC_SYNC = 0x000, VEC_IRQ = 0x080, VEC_FIQ = 0x100, VEC_SERROR = 0x180 };
 
 static void enter_exception(struct cpu *cpu, unsigned target, enum vector vec, uint64_t ret)
 {
@@ -253,18 +253,32 @@ static enum step_result take_undef(struct cpu *cpu, uint32_t insn)
     return take_sync(cpu, sync_target(cpu, 0), EC_UNKNOWN, 0, cpu->pc, false, 0);
 }
 
+/* Virtual interrupts that exist for the current exception level. */
+static unsigned virtual_lines(const struct cpu *cpu)
+{
+    unsigned l = cpu->lines;
+
+    if (cpu->el >= 2 || cpu->m->start_el < 2 || (cpu->hcr & HCR_TGE))
+        return 0;
+    return (cpu->hcr & HCR_IMO ? l & (LINE_VIRQ | LINE_VI) : 0) |
+           (cpu->hcr & HCR_FMO ? l & (LINE_VFIQ | LINE_VF) : 0) |
+           (cpu->hcr & HCR_AMO ? l & LINE_VSE : 0);
+}
+
 bool cpu_irq_pending(const struct cpu *cpu)
 {
-    return cpu->irq_line || cpu->fiq_line;
+    return cpu->lines && ((cpu->lines & (LINE_IRQ | LINE_FIQ)) || virtual_lines(cpu));
 }
 
 /* Deliver a pending interrupt if it is not masked. */
 static bool take_interrupt(struct cpu *cpu)
 {
+    unsigned virtual;
+
     for (int fiq = 1; fiq >= 0; fiq--) {
         unsigned target = 1;
 
-        if (!(fiq ? cpu->fiq_line : cpu->irq_line))
+        if (!(cpu->lines & (fiq ? LINE_FIQ : LINE_IRQ)))
             continue;
         if (cpu->m->start_el >= 3 && (cpu->scr & (fiq ? SCR_FIQ : SCR_IRQ)))
             target = 3;
@@ -278,7 +292,20 @@ static bool take_interrupt(struct cpu *cpu)
         enter_exception(cpu, target, fiq ? VEC_FIQ : VEC_IRQ, cpu->pc);
         return true;
     }
-    return false;
+    virtual = virtual_lines(cpu);
+    if ((virtual & (LINE_VIRQ | LINE_VI)) && !(cpu->daif & 2)) {
+        enter_exception(cpu, 1, VEC_IRQ, cpu->pc);
+    } else if ((virtual & (LINE_VFIQ | LINE_VF)) && !(cpu->daif & 1)) {
+        enter_exception(cpu, 1, VEC_FIQ, cpu->pc);
+    } else if ((virtual & LINE_VSE) && !(cpu->daif & 4)) {
+        cpu->hcr &= ~HCR_VSE;
+        cpu->lines &= ~(unsigned)LINE_VSE;
+        cpu->esr[1] = (uint64_t)EC_SERROR << 26 | 1u << 25 | (cpu->vsesr & 0x1ffffff);
+        enter_exception(cpu, 1, VEC_SERROR, cpu->pc);
+    } else {
+        return false;
+    }
+    return true;
 }
 
 bool fp_enabled(struct cpu *cpu)
@@ -409,7 +436,7 @@ enum step_result cpu_run(struct cpu *cpu, unsigned n, unsigned *executed)
 
     cpu->yield = false;
     for (i = 0; i < n && res == STEP_OK && !cpu->yield && !cpu->waiting; i++) {
-        if (__builtin_expect(cpu_irq_pending(cpu), 0))
+        if (__builtin_expect(cpu->lines, 0))
             take_interrupt(cpu);
         res = step(cpu);
     }

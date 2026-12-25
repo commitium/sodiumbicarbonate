@@ -113,7 +113,7 @@ enum {
     EC_UNKNOWN = 0x00, EC_WFX = 0x01, EC_FP = 0x07, EC_PAUTH = 0x09, EC_BTI = 0x0d, EC_ILLEGAL = 0x0e, EC_SVC = 0x15,
     EC_HVC = 0x16, EC_SMC = 0x17, EC_SYSREG = 0x18, EC_IABT_LOWER = 0x20, EC_IABT = 0x21,
     EC_PC_ALIGN = 0x22, EC_DABT_LOWER = 0x24, EC_DABT = 0x25, EC_SP_ALIGN = 0x26,
-    EC_PACFAIL = 0x1c, EC_MOPS = 0x27, EC_BRK = 0x3c,
+    EC_PACFAIL = 0x1c, EC_MOPS = 0x27, EC_SERROR = 0x2f, EC_BRK = 0x3c,
 };
 
 /* SCTLR_ELx bits. */
@@ -129,6 +129,10 @@ enum {
 #define HCR_VM   (1ull << 0)
 #define HCR_FMO  (1ull << 3)
 #define HCR_IMO  (1ull << 4)
+#define HCR_AMO  (1ull << 5)
+#define HCR_VF   (1ull << 6)
+#define HCR_VI   (1ull << 7)
+#define HCR_VSE  (1ull << 8)
 #define HCR_TWI  (1ull << 13)
 #define HCR_TWE  (1ull << 14)
 #define HCR_TSC  (1ull << 19)
