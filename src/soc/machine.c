@@ -88,6 +88,10 @@ void machine_update_timers(struct cpu *cpu)
                   timer_fires(cpu->cnthp_ctl, cpu->cnthp_cval, now));
     gic_set_level(gic, cpu->index, G6_IRQ_CNTPS,
                   timer_fires(cpu->cntps_ctl, cpu->cntps_cval, now));
+    if (cpu->pmu.enable || cpu->pmu.overflow) {
+        pmu_update(cpu);
+        pmu_update_line(cpu);
+    }
 }
 
 /* The next time any enabled timer fires, or UINT64_MAX. */

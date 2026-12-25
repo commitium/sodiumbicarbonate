@@ -195,6 +195,11 @@ size_t fdt_build(const struct machine *m, uint8_t *buf, size_t size, const char 
         end(&b);
     }
 
+    begin(&b, "pmu");
+    prop_string(&b, "compatible", "arm,armv8-pmuv3");
+    CELLS(&b, "interrupts", PPI, G6_IRQ_PMU - 16, LEVEL_HIGH);
+    end(&b);
+
     begin(&b, "timer");
     prop(&b, "compatible", timer_compat, sizeof(timer_compat));
     CELLS(&b, "interrupts", PPI, G6_IRQ_CNTPS - 16, LEVEL_HIGH, PPI, G6_IRQ_CNTP - 16, LEVEL_HIGH,

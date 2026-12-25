@@ -17,7 +17,7 @@ seq 1 20000 | gzip -c | gunzip -c | sort -n -r | head -n 2 | tr '\n' ' '; echo
 WORK
 mkdir "$tmp/tmp" "$tmp/root"
 # The kernel accepts several archives in a row.
-cp "$programs/regs" "$programs/mte_user" "$programs/sme_user" "$programs/kvm" "$tmp/root/"
+cp "$programs/regs" "$programs/mte_user" "$programs/sme_user" "$programs/perf_user" "$programs/kvm" "$tmp/root/"
 (cd "$tmp/root" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) | cat "$dir/initramfs.gz" - > "$tmp/initramfs"
 sed "s,/tmp/,$tmp/tmp/,g" "$tmp/work" > "$tmp/host"
 LC_ALL=C sh "$tmp/host" > "$tmp/expected" 2>/dev/null
@@ -39,6 +39,7 @@ EXTRA
         echo "dmesg | grep -o 'Protected nVHE mode initialized successfully'"
         echo /kvm
         echo /sme_user            # Linux 6.12 has SME disabled
+        echo /perf_user           # and our configuration of it has no perf
         echo 'echo "board $(tr -d "\0" < /proc/device-tree/compatible)"'
     else
         echo "dmesg | grep -iE 'warn|bug|oops|error|stall|unhandled' | sed 's/^/PROBLEM: /'"
@@ -65,7 +66,8 @@ check '^memory tagging works$'
 check '^slept [34]$'
 check 'reboot: Power down'
 [ -z "$pixel" ] || { check '^board google,mbu$'; check '^Protected nVHE'
-                    check '^virtual machine: <SwT0>$'; check '^matrix extension works$'; }
+                    check '^virtual machine: <SwT0>$'; check '^matrix extension works$'
+                    check '^performance counters work$'; }
 if grep '^PROBLEM' "$tmp/log"; then ok=false; fi
 $ok || { tail -40 "$tmp/log"; exit 1; }
 echo "Linux booted, worked and powered off"

@@ -85,6 +85,13 @@ foreach(seed 1 2 3 4)
   guest_test(mte${seed})
 endforeach()
 
+foreach(seed 1 2 3)
+  guest_c_program(pmu${seed} pmu_fuzz.c -DSEED=${seed})
+  guest_test(pmu${seed})
+  guest_c_program(pmu_el2_${seed} pmu_fuzz.c -DSEED=${seed}0)
+  guest_test(pmu_el2_${seed} 2)
+endforeach()
+
 foreach(seed 1 2 3 4)
   guest_c_program(sve${seed} sve_fuzz.c -DSEED=${seed})
   guest_test(sve${seed})
@@ -120,7 +127,12 @@ add_custom_command(
   COMMAND ${AARCH64_CC} -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -nostdlib
           -static -o sme_user ${CMAKE_CURRENT_SOURCE_DIR}/guest/sme_user.c
   DEPENDS guest/sme_user.c VERBATIM)
-add_custom_target(linux_programs ALL DEPENDS regs kvm mte_user sme_user)
+add_custom_command(
+  OUTPUT perf_user
+  COMMAND ${AARCH64_CC} -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -nostdlib
+          -static -o perf_user ${CMAKE_CURRENT_SOURCE_DIR}/guest/perf_user.c
+  DEPENDS guest/perf_user.c VERBATIM)
+add_custom_target(linux_programs ALL DEPENDS regs kvm mte_user sme_user perf_user)
 if(EXISTS ${G6_LINUX_DIR}/Image)
   add_test(NAME linux COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/linux.sh $<TARGET_FILE:g6emu>
            ${G6_LINUX_DIR} ${CMAKE_CURRENT_BINARY_DIR})

@@ -38,7 +38,8 @@ struct board {
  */
 extern const struct board board_virt, board_pixel;
 
-/* Interrupt IDs of the timers. */
+/* Interrupt IDs of the performance monitors and the timers. */
+#define G6_IRQ_PMU   23
 #define G6_IRQ_CNTHP 26
 #define G6_IRQ_CNTV  27
 #define G6_IRQ_CNTPS 29

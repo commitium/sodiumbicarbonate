@@ -35,8 +35,8 @@ static uint64_t id_register(const struct cpu *cpu, unsigned key)
         return 1ull << 44 | 1ull << 40 | 1ull << 32 | 1 << 20 | 1 << 16 | 2 << 4 | 1;
     case SR(3, 0, 0, 4, 5):         /* ID_AA64SMFR0: SME2 I16I64 F64F64 I16I32 I8I32 F16F32 B16F32 BI32I32 F32F32 */
         return 1ull << 56 | 15ull << 52 | 1ull << 48 | 5ull << 44 | 15ull << 36 | 15ull << 32;
-    case SR(3, 0, 0, 5, 0):         /* ID_AA64DFR0: two breakpoints, two watchpoints */
-        return 1 << 20 | 1 << 12 | 6;
+    case SR(3, 0, 0, 5, 0):         /* ID_AA64DFR0: two breakpoints and watchpoints, PMUv3 for 8.5 */
+        return 1 << 20 | 1 << 12 | 6 << 8 | 6;
     case SR(3, 0, 0, 6, 0):         /* ID_AA64ISAR0 */
         return 2ull << 56 | 2ull << 52 | 1ull << 48 | 1ull << 44 | 1ull << 40 | 1ull << 36 |
                1ull << 32 | 1ull << 28 |
@@ -578,12 +578,23 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
     if (key == SR(3, 3, 13, 0, 5) && cpu->m->start_el >= 3 && cpu->el < 3 && !(cpu->scr >> 41 & 1))
         return sysreg_trap(cpu, insn, 3);
 
+    if (pmu_is_register(key)) {
+        int target = pmu_trap(cpu, key, read);
+
+        if (target >= 0 && !(key == SR(3, 3, 9, 14, 0) && !read && !cpu->el))
+            return sysreg_trap(cpu, insn, (unsigned)target);
+    }
+
     if (read) {
-        ok = read_register(cpu, key, &v);
+        ok = pmu_is_register(key) ? pmu_read(cpu, key, &v) : read_register(cpu, key, &v);
         if (ok)
             set_zr(cpu, rt, true, v);
     } else {
-        ok = write_register(cpu, key, reg_zr(cpu, rt));
+        /* What was counted so far depends on the old value of MDCR_EL2. */
+        if (key == SR(3, 4, 1, 1, 1))
+            pmu_update(cpu);
+        ok = pmu_is_register(key) ? pmu_write(cpu, key, reg_zr(cpu, rt))
+                                  : write_register(cpu, key, reg_zr(cpu, rt));
     }
     if (!ok) {
         if (cpu->m->verbose)

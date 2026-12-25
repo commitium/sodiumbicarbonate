@@ -11,6 +11,7 @@
 
 void cpu_pstate_changed(struct cpu *cpu)
 {
+    pmu_update(cpu);
     cpu->idx = cpu->el == 3 ? IDX_EL3 : cpu->el == 2 ? IDX_EL2 :
                cpu->el == 0 ? IDX_EL0 : cpu->pan ? IDX_EL1_PAN : IDX_EL1;
     cpu->fetch_va = TLB_INVALID;
@@ -66,6 +67,7 @@ void cpu_reset(struct cpu *cpu, struct machine *m, unsigned index, uint64_t pc, 
     cpu->mpidr = cpu->vmpidr = 1ull << 31 | 1ull << 24 | (uint64_t)index << 8;
     for (unsigned i = 1; i < 4; i++)
         cpu->sctlr[i] = 0x30d00800 | SCTLR_SPAN;
+    pmu_reset(cpu);
     cpu->oslsr = 0xa;       /* OS lock implemented and locked */
     cpu_set_fpcr(cpu, 0);
     mmu_flush(cpu);
@@ -482,6 +484,7 @@ enum step_result cpu_run(struct cpu *cpu, unsigned n, unsigned *executed)
     for (i = 0; i < n && res == STEP_OK && !cpu->yield && !cpu->waiting; i++) {
         if (__builtin_expect(cpu->lines, 0))
             take_interrupt(cpu);
+        cpu->ticks++;                   /* first, as the exception level may change */
         res = step(cpu);
     }
     *executed = i;

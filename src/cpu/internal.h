@@ -192,6 +192,13 @@ enum step_result cpu_eret(struct cpu *cpu, uint64_t target);
 /* sysreg.c: MRS, MSR, SYS, SYSL and MSR (immediate). */
 enum step_result exec_system(struct cpu *cpu, uint32_t insn);
 
+/* pmu.c: the performance monitors. */
+void pmu_reset(struct cpu *cpu);
+bool pmu_is_register(unsigned key);
+int pmu_trap(const struct cpu *cpu, unsigned key, bool read);
+bool pmu_read(struct cpu *cpu, unsigned key, uint64_t *v);
+bool pmu_write(struct cpu *cpu, unsigned key, uint64_t v);
+
 /* mops.c: CPY* and SET*. */
 enum step_result exec_mops(struct cpu *cpu, uint32_t insn);
 

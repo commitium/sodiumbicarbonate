@@ -71,4 +71,63 @@
     smstart za
     zero    {zt0}
 
+    /* Performance monitors: counter 0 overflows into 1, whose event is CHAIN. */
+    case    EL1H
+    mov     x2, #0x41
+    msr     pmcr_el0, x2
+    msr     pmevtyper0_el0, xzr
+    mov     x2, #0x1e
+    msr     pmevtyper1_el0, x2
+    mov     x2, #0xfffffffe
+    msr     pmevcntr0_el0, x2
+    mov     x2, #7
+    msr     pmevcntr1_el0, x2
+    mov     x2, #3
+    msr     pmcntenset_el0, x2
+    mov     x2, #1
+    msr     pmswinc_el0, x2
+    msr     pmswinc_el0, x2
+    msr     pmswinc_el0, x2
+    isb
+    mrs     x2, pmevcntr0_el0       /* 100000001, as all 64 bits count */
+    mrs     x3, pmevcntr1_el0       /* 8 */
+    mrs     x4, pmovsset_el0        /* 1 */
+    orr     x2, x2, x3, lsl #40
+    orr     x2, x2, x4, lsl #60
+    msr     far_el1, x2
+    svc     #0
+
+    /* One instruction takes one cycle, and only EL0's count here. */
+    case    EL1H
+    mov     x2, #-1
+    msr     pmcntenclr_el0, x2
+    mov     x2, #0x47
+    msr     pmcr_el0, x2
+    mov     x2, #0x8
+    msr     pmevtyper0_el0, x2      /* INST_RETIRED */
+    ldr     x2, =0x80000008
+    msr     pmevtyper1_el0, x2      /* not at EL1 */
+    msr     pmccfiltr_el0, xzr
+    ldr     x2, =0x80000003
+    msr     pmcntenset_el0, x2
+    nop
+    nop
+    nop
+    msr     pmcntenclr_el0, x2
+    mrs     x2, pmevcntr0_el0
+    mrs     x3, pmevcntr1_el0
+    mrs     x4, pmccntr_el0
+    orr     x2, x2, x3, lsl #16
+    orr     x2, x2, x4, lsl #32
+    msr     far_el1, x2
+    svc     #0
+
+    /* EL0 may use what PMUSERENR_EL0 allows: nothing. */
+    .irp    access, pmccntr_el0, pmcr_el0, pmxevcntr_el0
+    case    EL0
+    mrs     x2, \access
+    .endr
+    case    EL0
+    msr     pmswinc_el0, xzr
+
     end_cases

@@ -3,7 +3,7 @@
 An AArch64 emulator written from scratch in C, working towards Google's
 Tensor G6 (Pixel 11). See [plan.md](plan.md) for the milestones.
 
-**Status: M7, with parts of M6 missing.** It boots the Pixel 11's own kernel
+**Status: M7 done, M8 open.** It boots the Pixel 11's own kernel
 (Android 17, Linux 6.18), with Google's device tree for the chip, to a shell on
 all seven cores. That is the kernel only, not Android: no storage, display, GPU,
 TPU or any other Pixel hardware beyond the cores, interrupt controller, timers
@@ -14,14 +14,20 @@ Armv8.8/9.3 baseline are implemented, plus pointer authentication (QARMA3), BTI,
 memory tagging (MTE), the cryptographic extensions, SVE2 with vectors of 128
 bits, and SME2 with streaming vectors of up to 512 bits. Exception levels EL0 to
 EL3, both stages of the MMU, the GICv3 with its virtual interface (without
-LPIs), timers, PSCI and multicore operation are tested against QEMU. With `-e 2`
+LPIs), timers, performance monitors, PSCI and multicore operation are tested
+against QEMU. With `-e 2`
 the Pixel kernel starts like on the phone, sets up Android's protected
 hypervisor (pKVM), and can run virtual machines.
 
 There are two boards. `pixel` has the real addresses and core layout, from
 Google's GPL device tree sources. `virt` has the addresses of QEMU's board of
 that name, for running the same tests on both. Clock speeds come from press
-coverage and only describe the cores: this is not a timing simulator.
+coverage and only describe the cores: this is not a timing simulator, and every
+instruction counts as one cycle.
+
+Known to be missing: VHE, software step, breakpoints and watchpoints, LPIs, the
+SME2.1 and FP8 instructions of the real cores, and the real cache sizes. Some ID
+register values are guesses, as Arm's manuals for the cores could not be read.
 
 ## Build and test
 

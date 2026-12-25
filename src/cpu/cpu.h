@@ -82,6 +82,16 @@ enum cpu_line {
 /* Translation contexts with separate TLBs. */
 enum mmu_idx { IDX_EL0, IDX_EL1, IDX_EL1_PAN, IDX_EL2, IDX_EL3, NUM_IDX };
 
+#define PMU_COUNTERS 6
+
+/* Performance monitors. Bit 31 of the masks is the cycle counter, count[PMU_COUNTERS]. */
+struct pmu {
+    uint64_t count[PMU_COUNTERS + 1], type[PMU_COUNTERS + 1];
+    uint64_t control, enable, overflow, interrupt, select, user;
+    uint64_t last;          /* cpu->ticks up to where they have been counted */
+    unsigned el;            /* the exception level since then */
+};
+
 struct cpu {
     union {
         struct {
@@ -139,6 +149,9 @@ struct cpu {
     uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval, cnthp_ctl, cnthp_cval;
     uint64_t midr, mpidr;
 
+    uint64_t ticks;         /* instructions run, for the performance monitors */
+    struct pmu pmu;
+
     uint64_t gcr, rgsr, tfsr[4];        /* MTE; tfsr[0] is TFSRE0_EL1 */
     bool tag_unchecked;     /* accesses of the current instruction are not tag checked */
 
@@ -183,5 +196,9 @@ const struct a64_encoding *a64_lookup(uint32_t insn);
 bool a64_supported(const struct a64_encoding *e);
 extern const struct a64_encoding a64_encodings[];
 extern const unsigned a64_nencodings;
+
+/* pmu.c */
+void pmu_update(struct cpu *cpu);           /* count up to now; needed at changes of EL */
+void pmu_update_line(struct cpu *cpu);      /* the interrupt */
 
 #endif
