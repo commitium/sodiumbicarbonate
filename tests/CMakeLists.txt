@@ -2,6 +2,10 @@ find_program(AARCH64_CC aarch64-linux-gnu-gcc)
 find_program(QEMU_SYSTEM qemu-system-aarch64)
 find_package(Python3 COMPONENTS Interpreter)
 
+add_executable(decode_probe decode_probe.c)
+target_link_libraries(decode_probe PRIVATE g6core)
+add_test(NAME decode_probe COMMAND decode_probe)
+
 if(NOT AARCH64_CC)
   message(WARNING "aarch64-linux-gnu-gcc not found: guest tests are disabled")
   return()
@@ -33,7 +37,20 @@ guest_program(hello ${ASM_DIR}/hello.S)
 guest_test(hello)
 set_tests_properties(hello PROPERTIES PASS_REGULAR_EXPRESSION "hello from Tensor G6")
 
+foreach(name mops)
+  guest_program(${name} ${ASM_DIR}/${name}.S)
+  guest_test(${name})
+endforeach()
+
 if(Python3_FOUND AND QEMU_SYSTEM)
+  # Every supported encoding against QEMU.
+  set(G6_ISA_COUNT 8 CACHE STRING "instances of each encoding")
+  foreach(seed 1 2 3 4)
+    add_test(NAME isa${seed}_vs_qemu
+      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/isa.sh $<TARGET_FILE:g6emu>
+              --count ${G6_ISA_COUNT} --seed ${seed})
+  endforeach()
+
   set(G6_RANDOM_SEEDS 20 CACHE STRING "number of random differential tests")
   foreach(seed RANGE 1 ${G6_RANDOM_SEEDS})
     add_custom_command(

@@ -1,0 +1,45 @@
+/* The whole machine: cores, bus, interrupt controller and time. */
+#ifndef G6_MACHINE_H
+#define G6_MACHINE_H
+
+#include "cpu/cpu.h"
+#include "mem/bus.h"
+#include "soc/gic.h"
+#include "soc/tensor_g6.h"
+#include "soc/uart.h"
+
+/* The Armv8.6+ generic timer runs at 1 GHz: here, one tick per instruction. */
+#define CNTFRQ 1000000000ull
+
+/* How firmware calls are made; see psci.c. */
+enum psci_conduit { PSCI_NONE, PSCI_HVC, PSCI_SMC };
+
+struct machine {
+    struct bus bus;
+    struct gic gic;
+    struct uart uart;
+    struct cpu *cpus;
+    unsigned ncpus;
+    uint64_t time;          /* counter value */
+    unsigned start_el;      /* highest implemented exception level */
+    enum psci_conduit psci;
+    bool semihosting;
+    bool interactive;       /* read the host terminal, sleep when idle */
+    bool verbose;
+    bool stop;
+    int exit_code;
+};
+
+/* start_el also decides which exception levels exist: 1, 2 or 3. */
+bool machine_init(struct machine *m, unsigned ncpus, uint64_t ram_size, unsigned start_el);
+void machine_free(struct machine *m);
+/* Run until exit, a fatal error or the per-core instruction limit (0: none). */
+enum step_result machine_run(struct machine *m, uint64_t limit);
+
+/* Recompute one core's timer interrupt lines. */
+void machine_update_timers(struct cpu *cpu);
+
+/* Handle a firmware call; the result goes to x0. */
+enum step_result psci_call(struct cpu *cpu);
+
+#endif

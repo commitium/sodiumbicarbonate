@@ -1,26 +1,264 @@
+#include "cpu/cpu.h"
+
+#include <stdio.h>
 #include <string.h>
 
 #include "cpu/internal.h"
+#include "cpu/simd.h"
+#include "mem/mmu.h"
+#include "soc/machine.h"
 
-void cpu_reset(struct cpu *cpu, struct bus *bus, uint64_t pc)
+void cpu_pstate_changed(struct cpu *cpu)
 {
-    memset(cpu, 0, sizeof(*cpu));
-    cpu->bus = bus;
-    cpu->pc = pc;
+    cpu->idx = cpu->el == 3 ? IDX_EL3 : cpu->el == 2 ? IDX_EL2 :
+               cpu->el == 0 ? IDX_EL0 : cpu->pan ? IDX_EL1_PAN : IDX_EL1;
+    cpu->fetch_va = TLB_INVALID;
 }
 
-enum step_result cpu_step(struct cpu *cpu)
+static unsigned sp_index(const struct cpu *cpu)
 {
-    uint64_t word;
-    uint32_t insn;
+    return cpu->spsel ? cpu->el : 0;
+}
 
-    if ((cpu->pc & 3) || !bus_ram_ptr(cpu->bus, cpu->pc, 4)) {
-        cpu->fault_addr = cpu->pc;
-        cpu->fault_reason = "instruction fetch";
-        return STEP_FAULT;
+void cpu_set_spsel(struct cpu *cpu, bool spsel)
+{
+    cpu->sp_el[sp_index(cpu)] = cpu->sp;
+    cpu->spsel = spsel;
+    cpu->sp = cpu->sp_el[sp_index(cpu)];
+}
+
+static void set_el(struct cpu *cpu, unsigned el, bool spsel)
+{
+    cpu->sp_el[sp_index(cpu)] = cpu->sp;
+    cpu->el = el;
+    cpu->spsel = spsel;
+    cpu->sp = cpu->sp_el[sp_index(cpu)];
+}
+
+void cpu_set_fpcr(struct cpu *cpu, uint32_t value)
+{
+    static const enum fp_round modes[] = { RM_NEAREST, RM_PLUS, RM_MINUS, RM_ZERO };
+
+    value &= 0x07c80000;    /* AHP, DN, FZ, RMode, FZ16 */
+    cpu->fpcr = value;
+    cpu->fp.rm = modes[value >> 22 & 3];
+    cpu->fp.fz = value >> 24 & 1;
+    cpu->fp.fz16 = value >> 19 & 1;
+    cpu->fp.dn = value >> 25 & 1;
+    cpu->fp.ahp = value >> 26 & 1;
+}
+
+void cpu_reset(struct cpu *cpu, struct machine *m, unsigned index, uint64_t pc, unsigned el)
+{
+    /* Part numbers and revisions from the TRMs: C1-Ultra r1p1, C1-Pro r1p2. */
+    uint64_t midr = g6_cores[index].type == CORE_C1_ULTRA ? 0x411fd8c1 : 0x411fd8b2;
+
+    memset(cpu, 0, sizeof(*cpu));
+    cpu->m = m;
+    cpu->bus = &m->bus;
+    cpu->index = index;
+    cpu->pc = pc;
+    cpu->el = el;
+    cpu->spsel = true;
+    cpu->daif = 0xf;
+    cpu->midr = cpu->vpidr = midr;
+    cpu->mpidr = cpu->vmpidr = 1ull << 31 | 1ull << 24 | (uint64_t)index << 8;
+    for (unsigned i = 1; i < 4; i++)
+        cpu->sctlr[i] = 0x30d00800 | SCTLR_SPAN;
+    cpu->oslsr = 0xa;       /* OS lock implemented and locked */
+    cpu_set_fpcr(cpu, 0);
+    mmu_flush(cpu);
+    cpu_pstate_changed(cpu);
+}
+
+uint32_t cpu_pack_pstate(const struct cpu *cpu)
+{
+    return (uint32_t)cpu->n << 31 | (uint32_t)cpu->z << 30 | (uint32_t)cpu->c << 29 |
+           (uint32_t)cpu->v << 28 | (uint32_t)cpu->dit << 24 | (uint32_t)cpu->uao << 23 |
+           (uint32_t)cpu->pan << 22 | (uint32_t)cpu->ss << 21 | (uint32_t)cpu->il << 20 |
+           (uint32_t)cpu->ssbs << 12 | cpu->daif << 6 | cpu->el << 2 | cpu->spsel;
+}
+
+enum step_result cpu_eret(struct cpu *cpu)
+{
+    unsigned from = cpu->el;
+    uint64_t spsr = cpu->spsr[from], target = cpu->elr[from];
+    unsigned mode = spsr & 0x1f, el = mode >> 2 & 3;
+    bool illegal = (mode & 0x10) || (mode & 2) || (mode & 3 && !el) || el > from ||
+                   (el == 2 && cpu->m->start_el < 2) || (el == 1 && (cpu->hcr & HCR_TGE) &&
+                   cpu->m->start_el >= 2);
+
+    cpu->n = spsr >> 31 & 1;
+    cpu->z = spsr >> 30 & 1;
+    cpu->c = spsr >> 29 & 1;
+    cpu->v = spsr >> 28 & 1;
+    cpu->dit = spsr >> 24 & 1;
+    cpu->pan = spsr >> 22 & 1;
+    cpu->uao = spsr >> 23 & 1;
+    cpu->ssbs = spsr >> 12 & 1;
+    cpu->daif = spsr >> 6 & 0xf;
+    cpu->il = illegal || (spsr >> 20 & 1);
+    cpu->ss = false;        /* software step is not implemented */
+    if (!illegal)
+        set_el(cpu, el, mode & 1);
+    cpu->pc = target;
+    cpu->excl_valid = false;
+    cpu_pstate_changed(cpu);
+    return STEP_OK;
+}
+
+enum vector { VEC_SYNC = 0x000, VEC_IRQ = 0x080, VEC_FIQ = 0x100 };
+
+static void enter_exception(struct cpu *cpu, unsigned target, enum vector vec, uint64_t ret)
+{
+    uint32_t pstate = cpu_pack_pstate(cpu);
+    unsigned offset = vec;
+
+    if (target > cpu->el)
+        offset += 0x400;
+    else if (cpu->spsel)
+        offset += 0x200;
+    set_el(cpu, target, true);
+    cpu->spsr[target] = pstate;
+    cpu->elr[target] = ret;
+    cpu->daif = 0xf;
+    cpu->il = cpu->ss = cpu->uao = false;
+    if (target == 1 && !(cpu->sctlr[1] & SCTLR_SPAN))
+        cpu->pan = true;
+    cpu->ssbs = (cpu->sctlr[target] & SCTLR_DSSBS) != 0;
+    cpu->pc = (cpu->vbar[target] & ~0x7ffull) + offset;
+    cpu_pstate_changed(cpu);
+}
+
+/* The level that takes a synchronous exception from the current one. */
+static unsigned sync_target(const struct cpu *cpu, unsigned minimum)
+{
+    unsigned target = cpu->el ? cpu->el : 1;
+
+    if (cpu->el == 0 && (cpu->hcr & HCR_TGE) && cpu->m->start_el >= 2)
+        target = 2;
+    return target < minimum ? minimum : target;
+}
+
+static enum step_result fatal(struct cpu *cpu, const char *what)
+{
+    uint64_t insn = 0;
+    struct tlb_entry *e = mmu_lookup(cpu, cpu->pc, ACC_FETCH, cpu->idx);
+
+    if (e && e->host)
+        memcpy(&insn, e->host + (cpu->pc & 0xffc), 4);
+    fprintf(stderr, "g6emu: core %u: %s at pc 0x%llx (instruction %08llx, EL%u)\n",
+            cpu->index, what, (unsigned long long)cpu->pc, (unsigned long long)insn, cpu->el);
+    return STEP_FATAL;
+}
+
+/* Take a synchronous exception, unless its vector cannot even be fetched. */
+static enum step_result take_sync(struct cpu *cpu, unsigned target, unsigned ec, uint32_t iss,
+                                  uint64_t ret, bool has_far, uint64_t far)
+{
+    struct mem_fault saved = cpu->fault;
+    static const enum mmu_idx idx_of[] = { IDX_EL0, IDX_EL1, IDX_EL2, IDX_EL3 };
+    uint64_t vector = cpu->vbar[target] & ~0x7ffull;
+    struct tlb_entry *e = mmu_lookup(cpu, vector, ACC_FETCH, idx_of[target]);
+
+    if (!e || !e->host) {
+        char msg[128];
+
+        snprintf(msg, sizeof(msg), "no handler for exception class 0x%x, syndrome 0x%x, "
+                 "address 0x%llx", ec, iss, (unsigned long long)(has_far ? far : 0));
+        return fatal(cpu, msg);
     }
-    bus_read(cpu->bus, cpu->pc, 4, &word);
-    insn = (uint32_t)word;
+    cpu->fault = saved;
+    enter_exception(cpu, target, VEC_SYNC, ret);
+    cpu->esr[target] = (uint64_t)ec << 26 | 1ull << 25 | iss;
+    if (has_far)
+        cpu->far[target] = far;
+    return STEP_OK;
+}
+
+static enum step_result take_mem_fault(struct cpu *cpu)
+{
+    const struct mem_fault *f = &cpu->fault;
+    unsigned target = sync_target(cpu, f->stage2 ? 2 : 0);
+    bool lower = target > cpu->el;
+    unsigned ec = f->fetch ? (lower ? EC_IABT_LOWER : EC_IABT)
+                           : (lower ? EC_DABT_LOWER : EC_DABT);
+    uint32_t iss = f->fsc | (uint32_t)f->s1ptw << 7;
+
+    if (!f->fetch)
+        iss |= (uint32_t)(f->write || f->cache_op) << 6 | (uint32_t)f->cache_op << 8;
+    if (f->stage2)
+        cpu->hpfar = f->ipa >> 12 << 4;
+    if (cpu->m->verbose && f->fsc == FSC_EXTERNAL)
+        fprintf(stderr, "g6emu: core %u: %s unmapped physical memory, va 0x%llx, pc 0x%llx\n",
+                cpu->index, f->write ? "store to" : "load from",
+                (unsigned long long)f->va, (unsigned long long)cpu->pc);
+    return take_sync(cpu, target, ec, iss, cpu->pc, true, f->va);
+}
+
+/*
+ * The decode probe test checks that nothing Arm allocates to a supported
+ * feature ends up here by omission; -v shows what the guest tried.
+ */
+static enum step_result take_undef(struct cpu *cpu, uint32_t insn)
+{
+    const struct a64_encoding *e = a64_lookup(insn);
+
+    if (cpu->m->verbose && e)
+        fprintf(stderr, "g6emu: core %u: undefined %s (%08x) at pc 0x%llx\n", cpu->index,
+                e->name, insn, (unsigned long long)cpu->pc);
+    return take_sync(cpu, sync_target(cpu, 0), EC_UNKNOWN, 0, cpu->pc, false, 0);
+}
+
+bool cpu_irq_pending(const struct cpu *cpu)
+{
+    return cpu->irq_line || cpu->fiq_line;
+}
+
+/* Deliver a pending interrupt if it is not masked. */
+static bool take_interrupt(struct cpu *cpu)
+{
+    for (int fiq = 1; fiq >= 0; fiq--) {
+        unsigned target = 1;
+
+        if (!(fiq ? cpu->fiq_line : cpu->irq_line))
+            continue;
+        if (cpu->m->start_el >= 3 && (cpu->scr & (fiq ? SCR_FIQ : SCR_IRQ)))
+            target = 3;
+        else if (cpu->m->start_el >= 2 &&
+                 (cpu->hcr & (HCR_TGE | (fiq ? HCR_FMO : HCR_IMO))))
+            target = 2;
+        if (target < cpu->el)
+            continue;
+        if ((target == cpu->el || target == 1) && (cpu->daif & (fiq ? 1 : 2)))
+            continue;
+        enter_exception(cpu, target, fiq ? VEC_FIQ : VEC_IRQ, cpu->pc);
+        return true;
+    }
+    return false;
+}
+
+/* CPACR_EL1, CPTR_EL2 and CPTR_EL3 can trap FP and SIMD. */
+static bool fp_enabled(struct cpu *cpu)
+{
+    unsigned fpen = cpu->cpacr >> 20 & 3, target = 0;
+
+    if (cpu->el <= 1 && !(cpu->hcr & HCR_TGE) && (!(fpen & 1) || (fpen == 1 && !cpu->el)))
+        target = 1;
+    else if (cpu->m->start_el >= 2 && cpu->el <= 2 && (cpu->cptr[2] >> 10 & 1))
+        target = 2;
+    else if (cpu->m->start_el >= 3 && (cpu->cptr[3] >> 10 & 1))
+        target = 3;
+    if (!target)
+        return true;
+    trap(cpu, EC_FP, 0x1e << 20);       /* condition code valid, always */
+    cpu->trap.target_el = target;
+    return false;
+}
+
+enum step_result cpu_decode_exec(struct cpu *cpu, uint32_t insn)
+{
+    enum step_result res;
 
     /* Top-level A64 decode on op0, bits [28:25]. */
     switch (bits(insn, 28, 25)) {
@@ -29,10 +267,84 @@ enum step_result cpu_step(struct cpu *cpu)
     case 0xa: case 0xb:
         return exec_branch_sys(cpu, insn);
     case 0x4: case 0x6: case 0xc: case 0xe:
+        if ((insn & 0xfb200c00) == 0x19000400)
+            return exec_mops(cpu, insn);
+        if (bit(insn, 26) && !fp_enabled(cpu))
+            return STEP_TRAP;
         return exec_ldst(cpu, insn);
     case 0x5: case 0xd:
         return exec_dp_reg(cpu, insn);
+    case 0x7: case 0xf:
+        if (!fp_enabled(cpu))
+            return STEP_TRAP;
+        if ((insn & 0x5e000000) == 0x1e000000 && !bit(insn, 30))
+            return exec_fp_scalar(cpu, insn);
+        res = exec_simd(cpu, insn);
+        return res == STEP_UNDEF ? exec_crypto(cpu, insn) : res;
     default:
-        return STEP_UNDEF;  /* reserved, SME, SVE, SIMD/FP */
+        return STEP_UNDEF;  /* reserved, SME, SVE */
     }
+}
+
+static bool fetch(struct cpu *cpu, uint32_t *insn)
+{
+    struct tlb_entry *e;
+
+    if ((cpu->pc & ~0xfffull) != cpu->fetch_va || (cpu->pc & 3)) {
+        if (cpu->pc & 3)
+            return false;
+        e = mmu_lookup(cpu, cpu->pc, ACC_FETCH, cpu->idx);
+        if (!e)
+            return false;
+        if (!e->host) {
+            cpu->fault = (struct mem_fault){ .va = cpu->pc, .fsc = FSC_EXTERNAL, .fetch = true };
+            return false;
+        }
+        cpu->fetch_va = cpu->pc & ~0xfffull;
+        cpu->fetch_host = e->host;
+    }
+    memcpy(insn, cpu->fetch_host + (cpu->pc & 0xfff), 4);
+    return true;
+}
+
+static enum step_result step(struct cpu *cpu)
+{
+    uint32_t insn;
+    enum step_result res;
+
+    if (cpu->il)
+        return take_sync(cpu, sync_target(cpu, 0), EC_ILLEGAL, 0, cpu->pc, false, 0);
+    if (!fetch(cpu, &insn)) {
+        if (cpu->pc & 3)
+            return take_sync(cpu, sync_target(cpu, 0), EC_PC_ALIGN, 0, cpu->pc, true, cpu->pc);
+        return take_mem_fault(cpu);
+    }
+    res = cpu_decode_exec(cpu, insn);
+    switch (res) {
+    case STEP_UNDEF:
+        return take_undef(cpu, insn);
+    case STEP_FAULT:
+        return take_mem_fault(cpu);
+    case STEP_TRAP:
+        return take_sync(cpu, sync_target(cpu, cpu->trap.target_el), cpu->trap.ec,
+                         cpu->trap.iss, cpu->pc + (cpu->trap.after ? 4 : 0),
+                         cpu->trap.has_far, cpu->trap.far);
+    default:
+        return res;
+    }
+}
+
+enum step_result cpu_run(struct cpu *cpu, unsigned n, unsigned *executed)
+{
+    enum step_result res = STEP_OK;
+    unsigned i;
+
+    cpu->yield = false;
+    for (i = 0; i < n && res == STEP_OK && !cpu->yield && !cpu->waiting; i++) {
+        if (__builtin_expect(cpu_irq_pending(cpu), 0))
+            take_interrupt(cpu);
+        res = step(cpu);
+    }
+    *executed = i;
+    return res;
 }

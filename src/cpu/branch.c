@@ -1,5 +1,7 @@
-/* Branches, hints, barriers and semihosting. */
+/* Branches and exception-generating instructions. */
 #include "cpu/internal.h"
+#include "mem/mmu.h"
+#include "soc/machine.h"
 
 #define SYS_EXIT 0x18
 #define ADP_STOPPED_APPLICATION_EXIT 0x20026
@@ -7,18 +9,61 @@
 /* Only SYS_EXIT, so bare-metal tests can report a status (QEMU: -semihosting). */
 static enum step_result semihost(struct cpu *cpu)
 {
-    uint64_t reason, code;
+    uint64_t block[2];
 
     if ((uint32_t)cpu->x[0] != SYS_EXIT)
         return STEP_UNDEF;
-    if (!bus_read(cpu->bus, cpu->x[1], 8, &reason) ||
-        !bus_read(cpu->bus, cpu->x[1] + 8, 8, &code)) {
-        cpu->fault_addr = cpu->x[1];
-        cpu->fault_reason = "semihosting parameter block";
+    if (!mem_load(cpu, cpu->x[1], 8, &block[0], cpu->idx) ||
+        !mem_load(cpu, cpu->x[1] + 8, 8, &block[1], cpu->idx))
         return STEP_FAULT;
-    }
-    cpu->exit_code = reason == ADP_STOPPED_APPLICATION_EXIT ? (int)code : 1;
+    cpu->m->exit_code = block[0] == ADP_STOPPED_APPLICATION_EXIT ? (int)block[1] : 1;
     return STEP_EXIT;
+}
+
+/* SVC, HVC, SMC, BRK, HLT. */
+static enum step_result exception(struct cpu *cpu, uint32_t insn)
+{
+    const struct machine *m = cpu->m;
+    uint32_t imm = bits(insn, 20, 5);
+    enum step_result res;
+
+    switch (insn & 0xffe0001f) {
+    case 0xd4000001:                                    /* SVC */
+        res = trap(cpu, EC_SVC, imm);
+        break;
+    case 0xd4000002:                                    /* HVC */
+        if (cpu->el >= 1 && m->psci == PSCI_HVC && m->start_el < 2)
+            return psci_call(cpu);
+        if (cpu->el == 0 || m->start_el < 2 || (cpu->hcr & HCR_HCD) ||
+            (m->start_el == 3 && !(cpu->scr & SCR_HCE)))
+            return STEP_UNDEF;
+        res = trap(cpu, EC_HVC, imm);
+        cpu->trap.target_el = 2;
+        break;
+    case 0xd4000003:                                    /* SMC */
+        if (cpu->el == 0)
+            return STEP_UNDEF;
+        if (cpu->el == 1 && m->start_el >= 2 && (cpu->hcr & HCR_TSC)) {
+            res = trap(cpu, EC_SMC, imm);
+            cpu->trap.target_el = 2;
+            return res;                                 /* returns to the SMC itself */
+        }
+        if (m->psci == PSCI_SMC && m->start_el < 3)
+            return psci_call(cpu);
+        if (m->start_el < 3 || (cpu->scr & SCR_SMD))
+            return STEP_UNDEF;
+        res = trap(cpu, EC_SMC, imm);
+        cpu->trap.target_el = 3;
+        break;
+    case 0xd4200000:                                    /* BRK */
+        return trap(cpu, EC_BRK, imm);
+    default:
+        if (insn == 0xd45e0000 && m->semihosting)       /* HLT #0xf000 */
+            return semihost(cpu);
+        return STEP_UNDEF;
+    }
+    cpu->trap.after = true;
+    return res;
 }
 
 enum step_result exec_branch_sys(struct cpu *cpu, uint32_t insn)
@@ -52,17 +97,14 @@ enum step_result exec_branch_sys(struct cpu *cpu, uint32_t insn)
         if (bits(insn, 22, 21) == 1)
             cpu->x[30] = next;
         next = target;
-    } else if (insn == 0xd45e0000) {                    /* HLT #0xf000 */
-        return semihost(cpu);
-    } else if ((insn & 0xfffff01f) == 0xd503201f) {
-        /* Hint space: NOP, YIELD, WFE... No interrupts or events yet. */
-    } else if ((insn & 0xfffff01f) == 0xd503301f) {
-        unsigned op2 = bits(insn, 7, 5);    /* CLREX, DSB, DMB, ISB */
-
-        if (op2 != 2 && op2 != 4 && op2 != 5 && op2 != 6)
-            return STEP_UNDEF;
+    } else if (insn == 0xd69f03e0) {                    /* ERET */
+        return cpu->el ? cpu_eret(cpu) : STEP_UNDEF;
+    } else if ((insn & 0xff000000) == 0xd4000000) {
+        return exception(cpu, insn);
+    } else if ((insn & 0xffc00000) == 0xd5000000) {
+        return exec_system(cpu, insn);
     } else {
-        return STEP_UNDEF;  /* exceptions and system registers: M3 */
+        return STEP_UNDEF;
     }
     cpu->pc = next;
     return STEP_OK;

@@ -102,6 +102,61 @@ static inline bool cond_holds(const struct cpu *cpu, unsigned cond)
     return (cond & 1) ? !r : r;
 }
 
+/* Raise a synchronous exception with this syndrome. */
+static inline enum step_result trap(struct cpu *cpu, unsigned ec, uint32_t iss)
+{
+    cpu->trap = (struct trap){ .ec = ec, .iss = iss };
+    return STEP_TRAP;
+}
+
+enum {
+    EC_UNKNOWN = 0x00, EC_WFX = 0x01, EC_FP = 0x07, EC_ILLEGAL = 0x0e, EC_SVC = 0x15,
+    EC_HVC = 0x16, EC_SMC = 0x17, EC_SYSREG = 0x18, EC_IABT_LOWER = 0x20, EC_IABT = 0x21,
+    EC_PC_ALIGN = 0x22, EC_DABT_LOWER = 0x24, EC_DABT = 0x25, EC_SP_ALIGN = 0x26,
+    EC_MOPS = 0x27, EC_BRK = 0x3c,
+};
+
+/* SCTLR_ELx bits. */
+enum {
+    SCTLR_M = 1 << 0, SCTLR_A = 1 << 1, SCTLR_SA = 1 << 3, SCTLR_SA0 = 1 << 4,
+    SCTLR_UMA = 1 << 9, SCTLR_DZE = 1 << 14, SCTLR_UCT = 1 << 15, SCTLR_NTWI = 1 << 16,
+    SCTLR_NTWE = 1 << 18, SCTLR_WXN = 1 << 19, SCTLR_SPAN = 1 << 23, SCTLR_UCI = 1 << 26,
+};
+#define SCTLR_MSCEN (1ull << 33)
+#define SCTLR_DSSBS (1ull << 44)
+
+/* HCR_EL2 bits. */
+#define HCR_VM   (1ull << 0)
+#define HCR_FMO  (1ull << 3)
+#define HCR_IMO  (1ull << 4)
+#define HCR_TWI  (1ull << 13)
+#define HCR_TWE  (1ull << 14)
+#define HCR_TSC  (1ull << 19)
+#define HCR_TGE  (1ull << 27)
+#define HCR_HCD  (1ull << 29)
+
+/* SCR_EL3 bits. */
+#define SCR_IRQ (1ull << 1)
+#define SCR_FIQ (1ull << 2)
+#define SCR_EA  (1ull << 3)
+#define SCR_SMD (1ull << 7)
+#define SCR_HCE (1ull << 8)
+
+/* cpu.c */
+void cpu_pstate_changed(struct cpu *cpu);   /* after changing EL, PAN or SPSel */
+void cpu_set_spsel(struct cpu *cpu, bool spsel);
+void cpu_set_fpcr(struct cpu *cpu, uint32_t value);
+enum step_result cpu_eret(struct cpu *cpu);
+
+/* sysreg.c: MRS, MSR, SYS, SYSL and MSR (immediate). */
+enum step_result exec_system(struct cpu *cpu, uint32_t insn);
+
+/* mops.c: CPY* and SET*. */
+enum step_result exec_mops(struct cpu *cpu, uint32_t insn);
+
+/* ldst.c: traps a misaligned SP used as a base register. False if trapped. */
+bool check_sp(struct cpu *cpu, unsigned rn);
+
 /* Instruction groups. Each advances pc itself when it returns STEP_OK. */
 enum step_result exec_dp_imm(struct cpu *cpu, uint32_t insn);
 enum step_result exec_dp_reg(struct cpu *cpu, uint32_t insn);

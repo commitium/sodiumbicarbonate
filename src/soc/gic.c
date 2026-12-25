@@ -1,0 +1,451 @@
+#include "soc/gic.h"
+
+#include <string.h>
+
+#include "soc/machine.h"
+
+#define SR(op0, op1, crn, crm, op2) \
+    ((op0) << 14 | (op1) << 11 | (crn) << 7 | (crm) << 3 | (op2))
+
+#define SPURIOUS 1023
+#define PRIORITY_MASK 0xf8      /* 32 priority levels */
+
+enum { CTLR_GRP0 = 1, CTLR_GRP1 = 2, CTLR_ARE = 1 << 4, CTLR_DS = 1 << 6 };
+
+static struct gic_irq *irq_at(struct gic *gic, unsigned cpu, unsigned id)
+{
+    return id < 32 ? &gic->cpu[cpu].irq[id] : &gic->spi[id];
+}
+
+static bool pending(const struct gic_irq *i)
+{
+    return i->latched || (i->level && !i->edge);
+}
+
+static bool routed_here(const struct gic *gic, const struct gic_irq *i, unsigned cpu)
+{
+    if (i->route >> 31 & 1)             /* any core: always pick the first */
+        return cpu == 0;
+    return (i->route & 0xff00ffffffull) == (gic->m->cpus[cpu].mpidr & 0xff00ffffffull);
+}
+
+/* Highest-priority pending interrupt of one group, ignoring masks. */
+static unsigned best(struct gic *gic, unsigned cpu, bool group1, unsigned *priority)
+{
+    unsigned id = SPURIOUS;
+
+    *priority = 0x100;
+    if (!(gic->ctlr & (group1 ? CTLR_GRP1 : CTLR_GRP0)))
+        return id;
+    for (unsigned n = 0; n < GIC_NIRQS; n++) {
+        const struct gic_irq *i = irq_at(gic, cpu, n);
+
+        if (!i->enabled || i->active || i->group1 != group1 || !pending(i) ||
+            i->priority >= *priority || (n >= 32 && !routed_here(gic, i, cpu)))
+            continue;
+        *priority = i->priority;
+        id = n;
+    }
+    return id;
+}
+
+static unsigned running_priority(const struct gic_cpu *c)
+{
+    uint32_t apr = c->apr0 | c->apr1;
+
+    return apr ? (unsigned)__builtin_ctz(apr) << 3 : 0xff;
+}
+
+static unsigned group_priority(const struct gic_cpu *c, unsigned priority, bool group1)
+{
+    unsigned shift = group1 ? c->bpr1 : c->bpr0 + 1u;
+
+    return priority >> shift << shift;
+}
+
+static bool can_signal(const struct gic_cpu *c, unsigned priority, bool group1)
+{
+    return priority < c->pmr && group_priority(c, priority, group1) < running_priority(c);
+}
+
+static void update_cpu(struct gic *gic, unsigned cpu)
+{
+    struct gic_cpu *c = &gic->cpu[cpu];
+    unsigned p0, p1;
+    bool have0 = best(gic, cpu, false, &p0) != SPURIOUS && c->grpen0 && can_signal(c, p0, false);
+    bool have1 = best(gic, cpu, true, &p1) != SPURIOUS && c->grpen1 && can_signal(c, p1, true);
+
+    gic->m->cpus[cpu].fiq_line = have0 && (!have1 || p0 <= p1);
+    gic->m->cpus[cpu].irq_line = have1 && (!have0 || p1 < p0);
+}
+
+static void update(struct gic *gic)
+{
+    for (unsigned i = 0; i < gic->m->ncpus; i++)
+        update_cpu(gic, i);
+}
+
+void gic_set_level(struct gic *gic, unsigned cpu, unsigned id, bool level)
+{
+    struct gic_irq *i = irq_at(gic, cpu, id);
+
+    if (i->level == level)
+        return;
+    i->level = level;
+    if (level && i->edge)
+        i->latched = true;
+    if (id < 32)
+        update_cpu(gic, cpu);
+    else
+        update(gic);
+}
+
+/* One-bit-per-interrupt registers, selected by offset / 0x80. */
+static uint32_t read_bits(struct gic *gic, unsigned cpu, unsigned kind, unsigned first)
+{
+    uint32_t v = 0;
+
+    for (unsigned k = 0; k < 32; k++) {
+        const struct gic_irq *i = irq_at(gic, cpu, first + k);
+        bool b;
+
+        switch (kind) {
+        case 1: b = i->group1; break;
+        case 2: case 3: b = i->enabled; break;
+        case 4: case 5: b = pending(i); break;
+        default: b = i->active;
+        }
+        v |= (uint32_t)b << k;
+    }
+    return v;
+}
+
+static void write_bits(struct gic *gic, unsigned cpu, unsigned kind, unsigned first, uint32_t v)
+{
+    for (unsigned k = 0; k < 32; k++) {
+        struct gic_irq *i = irq_at(gic, cpu, first + k);
+        bool b = v >> k & 1;
+
+        if (kind == 1)
+            i->group1 = b;
+        if (!b)
+            continue;
+        switch (kind) {
+        case 2: i->enabled = true; break;
+        case 3: i->enabled = false; break;
+        case 4: i->latched = true; break;
+        case 5: i->latched = false; break;
+        case 6: i->active = true; break;
+        case 7: i->active = false; break;
+        }
+    }
+}
+
+/* Registers common to the distributor and the SGI/PPI frame. */
+static bool irq_registers(struct gic *gic, unsigned cpu, bool private, uint64_t off,
+                          unsigned size, bool write, uint64_t *v)
+{
+    unsigned first;
+
+    if (off >= 0x080 && off < 0x400) {
+        first = (unsigned)(off & 0x7c) * 8;
+        if (size != 4)
+            return false;
+        if (first >= (private ? 32 : GIC_NIRQS) || (!private && first < 32)) {
+            if (!write)
+                *v = 0;
+        } else if (write) {
+            write_bits(gic, cpu, (unsigned)(off >> 7), first, (uint32_t)*v);
+        } else {
+            *v = read_bits(gic, cpu, (unsigned)(off >> 7), first);
+        }
+        return true;
+    }
+    if (off >= 0x400 && off < 0x800) {          /* priorities, byte accessible */
+        if (!write)
+            *v = 0;
+        for (unsigned k = 0; k < size; k++) {
+            unsigned id = (unsigned)(off - 0x400) + k;
+
+            if (id >= (private ? 32 : GIC_NIRQS) || (!private && id < 32))
+                continue;
+            if (write)
+                irq_at(gic, cpu, id)->priority = (uint8_t)(*v >> (8 * k)) & PRIORITY_MASK;
+            else
+                *v |= (uint64_t)irq_at(gic, cpu, id)->priority << (8 * k);
+        }
+        return true;
+    }
+    if (off >= 0xc00 && off < 0xd00) {          /* configuration: two bits each */
+        first = (unsigned)(off - 0xc00) * 4;
+        if (!write)
+            *v = 0;
+        for (unsigned k = 0; k < 16; k++) {
+            unsigned id = first + k;
+
+            if (id >= (private ? 32 : GIC_NIRQS) || (!private && id < 32))
+                continue;
+            if (!write)
+                *v |= (uint64_t)irq_at(gic, cpu, id)->edge << (2 * k + 1);
+            else if (id >= 16)
+                irq_at(gic, cpu, id)->edge = *v >> (2 * k + 1) & 1;
+        }
+        return true;
+    }
+    if (off >= 0xd00 && off < 0xd80) {          /* group modifier: unused, one state */
+        if (!write)
+            *v = 0;
+        return true;
+    }
+    return false;
+}
+
+static bool dist_access(struct gic *gic, uint64_t off, unsigned size, bool write, uint64_t *v)
+{
+    if (off >= 0x6100 && off < 0x6000 + 8 * GIC_NIRQS) {    /* routing */
+        struct gic_irq *i = &gic->spi[(off - 0x6000) / 8];
+        unsigned shift = (off & 4) * 8;
+
+        if (size == 8) {
+            if (write)
+                i->route = *v;
+            else
+                *v = i->route;
+        } else if (write) {
+            i->route = (i->route & ~(0xffffffffull << shift)) | *v << shift;
+        } else {
+            *v = (uint32_t)(i->route >> shift);
+        }
+        return true;
+    }
+    if (irq_registers(gic, 0, false, off, size, write, v))
+        return true;
+    if (write) {
+        if (off == 0)
+            gic->ctlr = (*v & (CTLR_GRP0 | CTLR_GRP1)) | CTLR_ARE | CTLR_DS;
+        return true;
+    }
+    switch (off) {
+    case 0x0000: *v = gic->ctlr; break;
+    case 0x0004:                    /* TYPER: No1N, A3V, 10-bit INTIDs, line count */
+        *v = 1 << 25 | 1 << 24 | 9 << 19 | (GIC_NIRQS / 32 - 1);
+        break;
+    case 0x0008: *v = 0x43b; break; /* IIDR: Arm */
+    case 0xffe8: *v = 0x3b; break;  /* PIDR2: GICv3 */
+    default: *v = 0;                /* reserved registers read as zero */
+    }
+    return true;
+}
+
+static bool redist_access(struct gic *gic, uint64_t off, unsigned size, bool write, uint64_t *v)
+{
+    unsigned cpu = (unsigned)(off / GICR_STRIDE);
+    struct gic_cpu *c = &gic->cpu[cpu];
+    uint64_t typer;
+
+    off %= GICR_STRIDE;
+    if (off >= 0x10000) {
+        if (irq_registers(gic, cpu, true, off - 0x10000, size, write, v))
+            return true;
+        if (!write)
+            *v = 0;
+        return true;
+    }
+    if (write) {
+        if (off == 0x14)            /* WAKER: ChildrenAsleep follows ProcessorSleep */
+            c->waker = (uint32_t)(*v & 2) * 3;
+        return true;
+    }
+    switch (off) {
+    case 0x0004: *v = 0x43b; break;
+    case 0x0008: case 0x000c: {
+        uint64_t aff = gic->m->cpus[cpu].mpidr;
+
+        aff = (aff & 0xffffff) | (aff >> 32 & 0xff) << 24;
+        typer = aff << 32 | (uint64_t)cpu << 8 | (uint64_t)(cpu + 1 == gic->m->ncpus) << 4;
+        *v = size == 8 ? typer : (uint32_t)(typer >> (off & 4) * 8);
+        break;
+    }
+    case 0x0014: *v = c->waker; break;
+    case 0xffe8: *v = 0x3b; break;
+    default: *v = 0;
+    }
+    return true;
+}
+
+static bool dist_read(void *opaque, uint64_t off, unsigned size, uint64_t *v)
+{
+    return dist_access(opaque, off, size, false, v);
+}
+
+static bool dist_write(void *opaque, uint64_t off, unsigned size, uint64_t v)
+{
+    bool ok = dist_access(opaque, off, size, true, &v);
+
+    update(opaque);
+    return ok;
+}
+
+static bool redist_read(void *opaque, uint64_t off, unsigned size, uint64_t *v)
+{
+    return redist_access(opaque, off, size, false, v);
+}
+
+static bool redist_write(void *opaque, uint64_t off, unsigned size, uint64_t v)
+{
+    bool ok = redist_access(opaque, off, size, true, &v);
+
+    update(opaque);
+    return ok;
+}
+
+void gic_init(struct gic *gic, struct machine *m)
+{
+    memset(gic, 0, sizeof(*gic));
+    gic->m = m;
+    gic->ctlr = CTLR_ARE | CTLR_DS;
+    for (unsigned i = 0; i < GIC_MAX_CPUS; i++) {
+        gic->cpu[i].waker = 6;
+        gic->cpu[i].bpr0 = 2;
+        gic->cpu[i].bpr1 = 3;
+        for (unsigned n = 0; n < 16; n++)
+            gic->cpu[i].irq[n].edge = true;     /* SGIs */
+    }
+}
+
+struct device gic_dist_device(struct gic *gic, uint64_t base)
+{
+    return (struct device){
+        .name = "gicd", .base = base, .size = GICD_SIZE, .opaque = gic,
+        .read = dist_read, .write = dist_write,
+    };
+}
+
+struct device gic_redist_device(struct gic *gic, uint64_t base, unsigned ncpus)
+{
+    return (struct device){
+        .name = "gicr", .base = base, .size = (uint64_t)GICR_STRIDE * ncpus, .opaque = gic,
+        .read = redist_read, .write = redist_write,
+    };
+}
+
+static uint64_t acknowledge(struct gic *gic, unsigned cpu, bool group1)
+{
+    struct gic_cpu *c = &gic->cpu[cpu];
+    unsigned priority, id = best(gic, cpu, group1, &priority);
+    struct gic_irq *i;
+
+    if (id == SPURIOUS || !(group1 ? c->grpen1 : c->grpen0) || !can_signal(c, priority, group1))
+        return SPURIOUS;
+    i = irq_at(gic, cpu, id);
+    i->active = true;
+    i->latched = false;
+    *(group1 ? &c->apr1 : &c->apr0) |= 1u << (group_priority(c, priority, group1) >> 3);
+    update(gic);
+    return id;
+}
+
+static void deactivate(struct gic *gic, unsigned cpu, unsigned id)
+{
+    if (id < GIC_NIRQS)
+        irq_at(gic, cpu, id)->active = false;
+}
+
+static void end_of_interrupt(struct gic *gic, unsigned cpu, unsigned id, bool group1)
+{
+    struct gic_cpu *c = &gic->cpu[cpu];
+    uint32_t *apr = group1 ? &c->apr1 : &c->apr0;
+
+    if (id >= GIC_NIRQS)
+        return;
+    *apr &= *apr - 1;                   /* drop the highest active priority */
+    if (!c->eoimode)
+        deactivate(gic, cpu, id);
+    update(gic);
+}
+
+/* ICC_SGI1R and ICC_SGI0R. */
+static void send_sgi(struct gic *gic, unsigned from, uint64_t v, bool group1)
+{
+    unsigned id = v >> 24 & 15;
+    uint64_t aff = (v >> 16 & 0xff) << 8 | (v >> 32 & 0xff) << 16 | (v >> 48 & 0xff) << 32;
+
+    for (unsigned i = 0; i < gic->m->ncpus; i++) {
+        uint64_t mpidr = gic->m->cpus[i].mpidr & 0xff00ffffffull;
+        struct gic_irq *irq = &gic->cpu[i].irq[id];
+
+        if (v >> 40 & 1) {              /* all but self */
+            if (i == from)
+                continue;
+        } else if ((mpidr & ~0xffull) != aff || (mpidr & 0xff) > 15 ||
+                   !(v >> (mpidr & 0xff) & 1)) {
+            continue;
+        }
+        if (irq->group1 == group1)
+            irq->latched = true;
+    }
+    update(gic);
+}
+
+bool gic_cpu_read(struct cpu *cpu, unsigned key, uint64_t *v)
+{
+    struct gic *gic = &cpu->m->gic;
+    unsigned self = cpu->index, priority;
+    struct gic_cpu *c = &gic->cpu[self];
+
+    switch (key) {
+    case SR(3, 0, 4, 6, 0): *v = c->pmr; break;                             /* PMR */
+    case SR(3, 0, 12, 8, 0): *v = acknowledge(gic, self, false); break;     /* IAR0 */
+    case SR(3, 0, 12, 12, 0): *v = acknowledge(gic, self, true); break;     /* IAR1 */
+    case SR(3, 0, 12, 8, 2): *v = best(gic, self, false, &priority); break; /* HPPIR0 */
+    case SR(3, 0, 12, 12, 2): *v = best(gic, self, true, &priority); break; /* HPPIR1 */
+    case SR(3, 0, 12, 8, 3): *v = c->bpr0; break;
+    case SR(3, 0, 12, 12, 3): *v = c->bpr1; break;
+    case SR(3, 0, 12, 8, 4): *v = c->apr0; break;
+    case SR(3, 0, 12, 9, 0): *v = c->apr1; break;
+    case SR(3, 0, 12, 11, 3): *v = running_priority(c); break;
+    case SR(3, 0, 12, 12, 4): case SR(3, 6, 12, 12, 4):                     /* CTLR */
+        *v = 1 << 15 | 4 << 8 | (uint64_t)c->eoimode << 1;
+        break;
+    case SR(3, 0, 12, 12, 5): case SR(3, 6, 12, 12, 5): *v = 7; break;      /* SRE */
+    case SR(3, 4, 12, 9, 5): *v = 0xf; break;                               /* SRE_EL2 */
+    case SR(3, 0, 12, 12, 6): *v = c->grpen0; break;
+    case SR(3, 0, 12, 12, 7): *v = c->grpen1; break;
+    case SR(3, 6, 12, 12, 7): *v = c->grpen1 ? 3 : 0; break;
+    case SR(3, 4, 12, 11, 0): *v = 0; break;                                /* ICH_HCR */
+    default: return false;
+    }
+    return true;
+}
+
+bool gic_cpu_write(struct cpu *cpu, unsigned key, uint64_t v)
+{
+    struct gic *gic = &cpu->m->gic;
+    unsigned self = cpu->index;
+    struct gic_cpu *c = &gic->cpu[self];
+
+    switch (key) {
+    case SR(3, 0, 4, 6, 0): c->pmr = v & PRIORITY_MASK; break;
+    case SR(3, 0, 12, 8, 1): end_of_interrupt(gic, self, v & 0xffffff, false); return true;
+    case SR(3, 0, 12, 12, 1): end_of_interrupt(gic, self, v & 0xffffff, true); return true;
+    case SR(3, 0, 12, 11, 1):                                               /* DIR */
+        if (c->eoimode)
+            deactivate(gic, self, v & 0xffffff);
+        break;
+    case SR(3, 0, 12, 11, 5): send_sgi(gic, self, v, true); return true;
+    case SR(3, 0, 12, 11, 7): send_sgi(gic, self, v, false); return true;
+    case SR(3, 0, 12, 8, 3): c->bpr0 = (v & 7) < 2 ? 2 : v & 7; break;
+    case SR(3, 0, 12, 12, 3): c->bpr1 = (v & 7) < 3 ? 3 : v & 7; break;
+    case SR(3, 0, 12, 8, 4): c->apr0 = (uint32_t)v; break;
+    case SR(3, 0, 12, 9, 0): c->apr1 = (uint32_t)v; break;
+    case SR(3, 0, 12, 12, 4): case SR(3, 6, 12, 12, 4): c->eoimode = v >> 1 & 1; break;
+    case SR(3, 0, 12, 12, 5): case SR(3, 6, 12, 12, 5): case SR(3, 4, 12, 9, 5): break;
+    case SR(3, 0, 12, 12, 6): c->grpen0 = v & 1; break;
+    case SR(3, 0, 12, 12, 7): c->grpen1 = v & 1; break;
+    case SR(3, 6, 12, 12, 7): c->grpen1 = v & 1; break;
+    case SR(3, 4, 12, 11, 0): break;
+    default: return false;
+    }
+    update_cpu(gic, self);
+    return true;
+}

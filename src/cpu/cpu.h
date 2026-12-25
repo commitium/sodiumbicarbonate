@@ -5,29 +5,138 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "cpu/fp.h"
 #include "mem/bus.h"
+
+struct machine;
 
 enum step_result {
     STEP_OK,
-    STEP_UNDEF,     /* unallocated or not yet implemented */
-    STEP_FAULT,     /* bad memory access; see fault_addr / fault_reason */
-    STEP_EXIT,      /* program asked to stop; see exit_code */
+    STEP_UNDEF,     /* unallocated, or not implemented */
+    STEP_FAULT,     /* memory access failed; see cpu->fault */
+    STEP_TRAP,      /* synchronous exception; see cpu->trap */
+    STEP_EXIT,      /* program asked to stop; see machine exit_code */
+    STEP_FATAL,     /* emulator cannot continue; message already printed */
 };
+
+union vreg {
+    uint64_t d[2];
+    uint32_t s[4];
+    uint16_t h[8];
+    uint8_t b[16];
+};
+
+/* Fault status codes, without the level where there is one. */
+enum {
+    FSC_ADDR_SIZE = 0x00, FSC_TRANSLATION = 0x04, FSC_ACCESS = 0x08, FSC_PERMISSION = 0x0c,
+    FSC_EXTERNAL = 0x10, FSC_EXTERNAL_WALK = 0x14, FSC_ALIGNMENT = 0x21,
+};
+
+struct mem_fault {
+    uint64_t va, ipa;
+    unsigned fsc;
+    bool write;
+    bool fetch;
+    bool cache_op;
+    bool stage2, s1ptw;
+};
+
+struct trap {
+    unsigned ec;
+    uint32_t iss;
+    unsigned target_el;     /* minimum target; 0 means the usual routing */
+    bool after;             /* return address is the next instruction */
+    bool has_far;
+    uint64_t far;
+};
+
+#define TLB_BITS 9
+#define TLB_SIZE (1u << TLB_BITS)
+#define TLB_INVALID 1ull    /* never equals a page-aligned address */
+
+struct tlb_entry {
+    uint64_t tag_r, tag_w, tag_x;
+    uint8_t *host;          /* NULL when the page is not RAM */
+    uint64_t pa;
+    bool normal;            /* unaligned accesses allowed */
+    bool global;
+    bool large;             /* came from a block mapping */
+};
+
+/* Translation contexts with separate TLBs. */
+enum mmu_idx { IDX_EL0, IDX_EL1, IDX_EL1_PAN, IDX_EL2, IDX_EL3, NUM_IDX };
 
 struct cpu {
     uint64_t x[31];
-    uint64_t sp;
     uint64_t pc;
+    uint64_t sp;            /* the selected stack pointer */
     bool n, z, c, v;
-    struct bus *bus;
 
-    uint64_t fault_addr;
-    const char *fault_reason;
-    int exit_code;
+    /* Instruction fetch window: one page. */
+    uint64_t fetch_va;
+    const uint8_t *fetch_host;
+
+    bool irq_line, fiq_line;    /* driven by the interrupt controller */
+    bool waiting;               /* in WFI */
+    bool online;
+    bool yield;                 /* end this core's turn */
+
+    union vreg vr[32];
+    struct fp_state fp;     /* FPSR flags and decoded FPCR */
+    uint32_t fpcr;
+
+    /* PSTATE */
+    unsigned el;
+    bool spsel;
+    unsigned daif;          /* D = 8, A = 4, I = 2, F = 1 */
+    bool pan, uao, dit, ssbs, ss, il;
+    enum mmu_idx idx;       /* derived: context for normal data accesses */
+
+    /* Registers banked by exception level; index 0 is only used by some. */
+    uint64_t sp_el[4], elr[4], spsr[4], esr[4], far[4], vbar[4], sctlr[4], tcr[4];
+    uint64_t ttbr0[4], ttbr1[4], mair[4], amair[4], afsr0[4], afsr1[4], actlr[4];
+    uint64_t tpidr[4], tpidrro, contextidr[4];
+    uint64_t cpacr, cptr[4], hcr, vttbr, vtcr, hpfar, mdcr[4], hstr, scr, par;
+    uint64_t vpidr, vmpidr, mdscr, osdlr, oslsr, csselr, disr;
+    uint64_t dbgbvr[2], dbgbcr[2], dbgwvr[2], dbgwcr[2], lor[4];
+    uint64_t cntkctl, cnthctl, cntvoff, cntps_ctl, cntps_cval;
+    uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval, cnthp_ctl, cnthp_cval;
+    uint64_t midr, mpidr;
+
+    /* Exclusive monitor. Success requires memory to still hold the value. */
+    bool excl_valid;
+    uint64_t excl_addr, excl_val[2];
+    unsigned excl_size;
+
+    struct tlb_entry tlb[NUM_IDX][TLB_SIZE];
+    bool tlb_large[2];      /* block mappings cached in the low / high VA half */
+
+    struct mem_fault fault;
+    struct trap trap;
+
+    struct bus *bus;
+    struct machine *m;
+    unsigned index;
 };
 
-void cpu_reset(struct cpu *cpu, struct bus *bus, uint64_t pc);
-/* Execute one instruction. On anything but STEP_OK, pc still points at it. */
-enum step_result cpu_step(struct cpu *cpu);
+void cpu_reset(struct cpu *cpu, struct machine *m, unsigned index, uint64_t pc, unsigned el);
+/* Run up to n instructions; stops early on anything but STEP_OK, WFI or yield. */
+enum step_result cpu_run(struct cpu *cpu, unsigned n, unsigned *executed);
+/* Execute one instruction without taking exceptions; used by the decode probe. */
+enum step_result cpu_decode_exec(struct cpu *cpu, uint32_t insn);
+
+uint32_t cpu_pack_pstate(const struct cpu *cpu);
+bool cpu_irq_pending(const struct cpu *cpu);    /* wakes WFI even when masked */
+
+/* a64_table.c: the generated encoding table. */
+struct a64_encoding {
+    uint32_t mask, value;
+    const char *name, *features;
+    uint32_t exclude[3][2];
+};
+const struct a64_encoding *a64_lookup(uint32_t insn);
+bool a64_supported(const struct a64_encoding *e);
+extern const struct a64_encoding a64_encodings[];
+extern const unsigned a64_nencodings;
 
 #endif

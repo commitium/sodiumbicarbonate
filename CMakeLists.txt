@@ -7,19 +7,33 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_executable(g6emu
-  src/main.c
+add_library(g6core STATIC
   src/loader.c
+  src/fdt.c
   src/mem/bus.c
+  src/mem/mmu.c
   src/soc/uart.c
+  src/soc/gic.c
+  src/soc/psci.c
+  src/soc/machine.c
   src/soc/tensor_g6.c
   src/cpu/cpu.c
+  src/cpu/a64_table.c
   src/cpu/dp_imm.c
   src/cpu/dp_reg.c
   src/cpu/branch.c
-  src/cpu/ldst.c)
-target_include_directories(g6emu PRIVATE src)
-target_compile_options(g6emu PRIVATE -Wall -Wextra -Werror)
+  src/cpu/sysreg.c
+  src/cpu/ldst.c
+  src/cpu/mops.c
+  src/cpu/fp.c
+  src/cpu/fpscalar.c
+  src/cpu/simd.c
+  src/cpu/crypto.c)
+target_include_directories(g6core PUBLIC src)
+target_compile_options(g6core PUBLIC -Wall -Wextra -Werror)
+
+add_executable(g6emu src/main.c)
+target_link_libraries(g6emu PRIVATE g6core)
 
 enable_testing()
 add_subdirectory(tests)

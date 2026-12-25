@@ -1,42 +1,107 @@
 #include "soc/uart.h"
 
-#define UARTDR 0x00
-#define UARTFR 0x18
-#define UARTIMSC_END 0x48
+#include <string.h>
 
-#define FR_RXFE (1u << 4)
-#define FR_TXFE (1u << 7)
+#include "soc/gic.h"
+
+enum {
+    UARTDR = 0x00, UARTRSR = 0x04, UARTFR = 0x18, UARTCR = 0x30, UARTIMSC = 0x38,
+    UARTRIS = 0x3c, UARTMIS = 0x40, UARTICR = 0x44, UARTDMACR = 0x48, UARTID = 0xfe0,
+};
+
+enum { FR_RXFE = 1 << 4, FR_TXFE = 1 << 7 };
+enum { INT_RX = 1 << 4, INT_TX = 1 << 5, INT_RT = 1 << 6 };
+
+static void update_irq(struct uart *u)
+{
+    if (u->rx_count)
+        u->ris |= INT_RX | INT_RT;
+    else
+        u->ris &= ~(uint32_t)(INT_RX | INT_RT);
+    if (u->gic)
+        gic_set_level(u->gic, 0, u->irq, (u->ris & u->imsc) != 0);
+}
 
 static bool uart_read(void *opaque, uint64_t offset, unsigned size, uint64_t *value)
 {
-    (void)opaque;
+    static const uint8_t id[] = { 0x11, 0x10, 0x34, 0x00, 0x0d, 0xf0, 0x05, 0xb1 };
+    struct uart *u = opaque;
+
     (void)size;
-    if (offset > UARTIMSC_END)
+    if (offset >= UARTID) {
+        *value = id[(offset - UARTID) / 4];
+        return true;
+    }
+    if (offset > UARTDMACR)
         return false;
-    /* No input yet, so the receive FIFO is always empty. */
-    *value = offset == UARTFR ? FR_RXFE | FR_TXFE : 0;
+    switch (offset) {
+    case UARTDR:
+        *value = 0;
+        if (u->rx_count) {
+            *value = u->rx[u->rx_head];
+            u->rx_head = (u->rx_head + 1) % sizeof(u->rx);
+            u->rx_count--;
+            update_irq(u);
+        }
+        break;
+    case UARTRSR: *value = 0; break;
+    case UARTFR: *value = FR_TXFE | (u->rx_count ? 0 : FR_RXFE); break;
+    case UARTCR: *value = u->cr; break;
+    case UARTIMSC: *value = u->imsc; break;
+    case UARTRIS: *value = u->ris; break;
+    case UARTMIS: *value = u->ris & u->imsc; break;
+    default: *value = u->regs[offset / 4];
+    }
     return true;
 }
 
 static bool uart_write(void *opaque, uint64_t offset, unsigned size, uint64_t value)
 {
-    FILE *out = opaque;
+    struct uart *u = opaque;
 
     (void)size;
-    if (offset > UARTIMSC_END)
-        return false;
-    if (offset == UARTDR) {
-        fputc((int)(value & 0xff), out);
-        fflush(out);
+    if (offset > UARTDMACR)
+        return offset >= UARTID;
+    switch (offset) {
+    case UARTDR:
+        fputc((int)(value & 0xff), u->out);
+        if ((value & 0xff) == '\n' || u->rx_count || (u->imsc & INT_RX))
+            fflush(u->out);
+        u->ris |= INT_TX;               /* sent at once, so there is room again */
+        break;
+    case UARTRSR: case UARTFR: break;
+    case UARTCR: u->cr = (uint32_t)value; break;
+    case UARTIMSC: u->imsc = (uint32_t)value; break;
+    case UARTICR: u->ris &= ~(uint32_t)value; break;
+    default: u->regs[offset / 4] = (uint32_t)value;
     }
-    /* Baud rate, line control and interrupt mask writes have no effect. */
+    update_irq(u);
     return true;
 }
 
-struct device uart_device(uint64_t base, FILE *out)
+void uart_init(struct uart *u, FILE *out, struct gic *gic, unsigned irq)
+{
+    memset(u, 0, sizeof(*u));
+    u->out = out;
+    u->gic = gic;
+    u->irq = irq;
+    u->cr = 0x300;
+}
+
+unsigned uart_receive(struct uart *u, const uint8_t *data, unsigned len)
+{
+    unsigned n = 0;
+
+    while (n < len && u->rx_count < sizeof(u->rx))
+        u->rx[(u->rx_head + u->rx_count++) % sizeof(u->rx)] = data[n++];
+    update_irq(u);
+    return n;
+}
+
+struct device uart_device(struct uart *u, uint64_t base)
 {
     return (struct device){
-        .name = "pl011", .base = base, .size = UART_SIZE, .opaque = out,
+        .name = "pl011", .base = base, .size = UART_SIZE, .opaque = u,
         .read = uart_read, .write = uart_write,
     };
 }

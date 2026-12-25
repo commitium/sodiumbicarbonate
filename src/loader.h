@@ -1,4 +1,4 @@
-/* Load a program into RAM. */
+/* Load programs, kernels and other files into RAM. */
 #ifndef G6_LOADER_H
 #define G6_LOADER_H
 
@@ -9,5 +9,11 @@
  * file is copied to raw_addr. Returns false after printing a message.
  */
 bool load_image(struct bus *bus, const char *path, uint64_t raw_addr, uint64_t *entry);
+
+/* Copy a file to addr. *end is the first address after it. */
+bool load_blob(struct bus *bus, const char *path, uint64_t addr, uint64_t *end);
+
+/* An arm64 Linux Image. *end includes its uninitialised memory. */
+bool load_linux(struct bus *bus, const char *path, uint64_t *entry, uint64_t *end);
 
 #endif

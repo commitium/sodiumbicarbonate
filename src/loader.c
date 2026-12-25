@@ -90,3 +90,43 @@ bool load_image(struct bus *bus, const char *path, uint64_t raw_addr, uint64_t *
     free(data);
     return ok;
 }
+
+bool load_blob(struct bus *bus, const char *path, uint64_t addr, uint64_t *end)
+{
+    size_t len;
+    unsigned char *data = read_file(path, &len);
+    void *dst;
+
+    if (!data)
+        return false;
+    dst = bus_ram_ptr(bus, addr, len);
+    if (dst)
+        memcpy(dst, data, len);
+    else
+        fprintf(stderr, "%s: does not fit in RAM at 0x%llx\n", path, (unsigned long long)addr);
+    free(data);
+    *end = addr + len;
+    return dst != NULL;
+}
+
+bool load_linux(struct bus *bus, const char *path, uint64_t *entry, uint64_t *end)
+{
+    /* The first 2 MB are left for the device tree. */
+    uint64_t base = bus->ram_base + 0x200000, text_offset, image_size, file_end;
+    const uint8_t *header;
+    uint32_t magic;
+
+    if (!load_blob(bus, path, base, &file_end))
+        return false;
+    header = bus_ram_ptr(bus, base, 64);
+    memcpy(&text_offset, header + 8, 8);
+    memcpy(&image_size, header + 16, 8);
+    memcpy(&magic, header + 56, 4);
+    if (magic != 0x644d5241 || text_offset) {
+        fprintf(stderr, "%s: not a supported arm64 Linux Image (compressed?)\n", path);
+        return false;
+    }
+    *entry = base;
+    *end = base + image_size > file_end ? base + image_size : file_end;
+    return true;
+}

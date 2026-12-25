@@ -213,6 +213,24 @@ enum step_result exec_dp_reg(struct cpu *cpu, uint32_t insn)
         b = reg_zr(cpu, rm);
         r = add_with_carry(cpu, sf, reg_zr(cpu, rn), sub ? ~b : b, cpu->c, bit(insn, 29));
         set_zr(cpu, rd, sf, r);
+    } else if ((insn & 0xffe07c10) == 0xba000400) {     /* RMIF */
+        unsigned nzcv = (unsigned)ror(reg_zr(cpu, rn), bits(insn, 20, 15), 64);
+
+        if (bit(insn, 3))
+            cpu->n = nzcv >> 3 & 1;
+        if (bit(insn, 2))
+            cpu->z = nzcv >> 2 & 1;
+        if (bit(insn, 1))
+            cpu->c = nzcv >> 1 & 1;
+        if (bit(insn, 0))
+            cpu->v = nzcv & 1;
+    } else if ((insn & 0xffffbc1f) == 0x3a00080d) {     /* SETF8, SETF16 */
+        unsigned top = bit(insn, 14) ? 15 : 7;
+
+        a = reg_zr(cpu, rn);
+        cpu->n = a >> top & 1;
+        cpu->z = !(a & ones(top + 1));
+        cpu->v = (a >> (top + 1) ^ a >> top) & 1;
     } else if ((insn & 0x3fe00410) == 0x3a400000) {     /* CCMN, CCMP */
         bool sub = bit(insn, 30);
 
