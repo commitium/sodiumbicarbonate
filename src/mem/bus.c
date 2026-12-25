@@ -1,26 +1,41 @@
 #include "mem/bus.h"
 
-#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "a little-endian host is required"
 #endif
 
-bool bus_init(struct bus *bus, uint64_t ram_base, uint64_t ram_size)
+/* Zeros, which take no space until something is written there. */
+static uint8_t *reserve(uint64_t size)
+{
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+
+    return p == MAP_FAILED ? NULL : p;
+}
+
+bool bus_init(struct bus *bus, uint64_t ram_base, uint64_t ram_size, uint64_t first_part, uint64_t second_base)
 {
     memset(bus, 0, sizeof(*bus));
-    bus->ram = calloc(1, ram_size);
     bus->ram_base = ram_base;
-    bus->ram_size = ram_size;
-    bus->tags = calloc(1, ram_size / 16 + 1);        /* translated code may look at one too many */
+    bus->ram_size = bus->ram_span = ram_size;
+    if (second_base && ram_size > first_part) {
+        bus->gap = first_part;
+        bus->gap_end = second_base - ram_base;
+        bus->ram_span = bus->gap_end + (ram_size - first_part);
+    }
+    bus->ram = reserve(bus->ram_span);
+    bus->tags = reserve(bus->ram_span / 16 + 1);        /* translated code may look at one too many */
     return bus->ram && bus->tags;
 }
 
 void bus_free(struct bus *bus)
 {
-    free(bus->ram);
-    free(bus->tags);
+    if (bus->ram)
+        munmap(bus->ram, bus->ram_span);
+    if (bus->tags)
+        munmap(bus->tags, bus->ram_span / 16 + 1);
     bus->ram = bus->tags = NULL;
 }
 
@@ -44,7 +59,8 @@ void *bus_ram_ptr(struct bus *bus, uint64_t addr, uint64_t len)
 {
     uint64_t off = addr - bus->ram_base;
 
-    if (addr < bus->ram_base || off > bus->ram_size || len > bus->ram_size - off)
+    if (addr < bus->ram_base || off > bus->ram_span || len > bus->ram_span - off ||
+        (off < bus->gap_end && off + len > bus->gap))
         return NULL;
     return bus->ram + off;
 }

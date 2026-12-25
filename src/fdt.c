@@ -363,8 +363,11 @@ size_t fdt_patch(const struct machine *m, const uint8_t *in, size_t len, uint8_t
             if (w == CONSOLE && m->extras.storage)
                 w = ELSEWHERE;          /* everything the console needs is there */
             if (w == MEMORY) {
-                CELLS(&b, "reg", HI(m->bus.ram_base), LO(m->bus.ram_base),
-                      HI(m->bus.ram_size), LO(m->bus.ram_size));
+                uint64_t low = m->bus.gap ? m->bus.gap : m->bus.ram_size, high = m->bus.ram_base + m->bus.gap_end;
+                uint32_t cells[8] = { HI(m->bus.ram_base), LO(m->bus.ram_base), HI(low), LO(low),
+                                      HI(high), LO(high), HI(m->bus.ram_size - low), LO(m->bus.ram_size - low) };
+
+                prop_cells(&b, "reg", cells, m->bus.gap ? 8 : 4);
             } else if (w == CHOSEN) {
                 if (cmdline)
                     prop_string(&b, "bootargs", cmdline);

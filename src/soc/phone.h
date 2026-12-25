@@ -17,6 +17,10 @@
 
 struct machine;
 
+/* Where the phone's memory is: this much from the board's ram_base, and the rest from here. */
+#define PHONE_LOW_RAM (2ull << 30)
+#define PHONE_HIGH_RAM 0x880000000ull
+
 struct phone {
     struct machine *m;
     struct tree tree;

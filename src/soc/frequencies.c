@@ -7,13 +7,12 @@
 
 /* ---- The parts ---- */
 
-enum { MAX_LEVELS = 14 };
+enum { MAX_LEVELS = 24 };
 
 /*
  * The names are the real ones. So are the numbers of those that are in "direct" folders
- * and of the processors, which the driver knows, the frequencies of the memory, which the
- * device tree has, and the ones below that end oddly. The others are from press coverage
- * or made up.
+ * and of the processors, which the driver knows, and the frequencies of the processors and
+ * the memory, which the device tree has. Most of the others are made up.
  */
 static const struct part {
     char name[8];
@@ -39,9 +38,15 @@ static const struct part {
     [27] = { "ispfe", NULL, TARGETED, { 1000, 800, 600, 400, 200 } },
     [31] = { "pcie", NULL, TARGETED, { 800, 600, 400, 200 } },
     [34] = { "dsu", NULL, INTERCONNECT, { 2600, 2200, 1920, 1400, 1000, 691 } },
-    [35] = { "cpu0", NULL, PROCESSOR, { 2650, 2200, 1800, 1400, 1000, 600 } },
-    [36] = { "cpu1", NULL, PROCESSOR, { 3380, 2800, 2200, 1700, 1200, 700 } },
-    [37] = { "cpu2", NULL, PROCESSOR, { 4110, 3400, 2700, 2000, 1400, 800 } },
+    [35] = { "cpu0", NULL, PROCESSOR,
+             { 2649, 2496, 2342, 2227, 2150, 2073, 1920, 1824, 1728, 1632, 1536, 1440, 1344, 1248,
+               1152, 1036, 960, 883, 787, 691, 614, 533, 394 } },
+    [36] = { "cpu1", NULL, PROCESSOR,
+             { 3379, 3148, 2899, 2649, 2476, 2304, 2169, 2035, 1920, 1804, 1689, 1574, 1440, 1305,
+               1171, 1036, 921, 844, 768, 691, 614, 533, 394 } },
+    [37] = { "cpu2", NULL, PROCESSOR,
+             { 4109, 4013, 3898, 3782, 3571, 3340, 3033, 2803, 2649, 2496, 2323, 2150, 1996, 1843,
+               1689, 1555, 1420, 1305, 1190, 1056, 921, 788 } },
 };
 enum { NPARTS = sizeof(parts) / sizeof(parts[0]) };
 _Static_assert((int)NPARTS <= (int)FREQUENCY_PARTS, "there is a register for each part");
@@ -62,7 +67,7 @@ enum { GET_PARTS = 0, GET_PART = 1, GET_LEVELS = 2 };
 
 static uint32_t level(const struct part *p, unsigned i)
 {
-    return i < levels_of(p) ? p->mhz[i] | 1u << 14 | (1000 - 40 * i) << 16 : 0;     /* MHz, valid, mV */
+    return i < levels_of(p) ? p->mhz[i] | 1u << 14 | (1000 - 25 * i) << 16 : 0;     /* MHz, valid, mV */
 }
 
 void frequencies_message(const uint32_t in[3], uint32_t out[3])

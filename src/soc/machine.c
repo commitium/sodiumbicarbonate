@@ -47,7 +47,7 @@ bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
     extras = &m->extras;
     m->disk.file = m->vnc.listener = m->vnc.viewer = m->net.socket = -1;
     m->cpus = calloc(ncpus, sizeof(*m->cpus));
-    if (!m->cpus || !bus_init(&m->bus, board->ram_base, ram_size))
+    if (!m->cpus || !bus_init(&m->bus, board->ram_base, ram_size, PHONE_LOW_RAM, extras->storage ? PHONE_HIGH_RAM : 0))
         return false;
     pthread_mutexattr_init(&recursive);
     pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE);
