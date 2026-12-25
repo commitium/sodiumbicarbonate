@@ -133,8 +133,26 @@ enum {
 #define HCR_TWE  (1ull << 14)
 #define HCR_TSC  (1ull << 19)
 #define HCR_TGE  (1ull << 27)
+#define HCR_TID1 (1ull << 16)
+#define HCR_TID2 (1ull << 17)
+#define HCR_TID3 (1ull << 18)
+#define HCR_TIDCP (1ull << 20)
+#define HCR_TACR (1ull << 21)
+#define HCR_TSW  (1ull << 22)
+#define HCR_TPC  (1ull << 23)
+#define HCR_TPU  (1ull << 24)
+#define HCR_TTLB (1ull << 25)
+#define HCR_TVM  (1ull << 26)
+#define HCR_TDZ  (1ull << 28)
 #define HCR_HCD  (1ull << 29)
+#define HCR_TRVM (1ull << 30)
+#define HCR_TLOR (1ull << 35)
 #define HCR_FWB  (1ull << 46)
+#define HCR_TID4 (1ull << 49)
+#define HCR_TICAB (1ull << 50)
+#define HCR_TOCU (1ull << 52)
+#define HCR_TTLBIS (1ull << 54)
+#define HCR_TTLBOS (1ull << 55)
 
 /* SCR_EL3 bits. */
 #define SCR_IRQ (1ull << 1)
@@ -142,6 +160,8 @@ enum {
 #define SCR_EA  (1ull << 3)
 #define SCR_SMD (1ull << 7)
 #define SCR_HCE (1ull << 8)
+#define SCR_TWI (1ull << 12)
+#define SCR_TWE (1ull << 13)
 
 /* cpu.c */
 void cpu_pstate_changed(struct cpu *cpu);   /* after changing EL, PAN or SPSel */

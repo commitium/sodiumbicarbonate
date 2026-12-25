@@ -346,6 +346,68 @@ static unsigned minimum_el(unsigned key)
     return levels[key >> 11 & 7];
 }
 
+/* HCR_EL2 bits that make an MRS or MSR at EL1 or EL0 trap to EL2. */
+static uint64_t register_traps(unsigned key, bool read)
+{
+    unsigned crn = key >> 7 & 15, crm = key >> 3 & 15;
+
+    switch (key) {
+    case SR(3, 0, 1, 0, 0):                                 /* SCTLR */
+    case SR(3, 0, 2, 0, 0): case SR(3, 0, 2, 0, 1): case SR(3, 0, 2, 0, 2):     /* TTBR, TCR */
+    case SR(3, 0, 5, 1, 0): case SR(3, 0, 5, 1, 1): case SR(3, 0, 5, 2, 0):     /* AFSR, ESR */
+    case SR(3, 0, 6, 0, 0): case SR(3, 0, 10, 2, 0): case SR(3, 0, 10, 3, 0):   /* FAR, MAIR */
+    case SR(3, 0, 13, 0, 1):                                /* CONTEXTIDR */
+        return read ? HCR_TRVM : HCR_TVM;
+    case SR(3, 0, 1, 0, 1): return HCR_TACR;
+    case SR(3, 0, 0, 0, 6): case SR(3, 1, 0, 0, 7): return HCR_TID1;
+    case SR(3, 3, 0, 0, 1): return HCR_TID2;
+    case SR(3, 1, 0, 0, 0): case SR(3, 1, 0, 0, 1): case SR(3, 2, 0, 0, 0):
+        return HCR_TID2 | HCR_TID4;
+    case SR(3, 0, 10, 4, 0): case SR(3, 0, 10, 4, 1): case SR(3, 0, 10, 4, 2):
+    case SR(3, 0, 10, 4, 3): case SR(3, 0, 10, 4, 7):
+        return HCR_TLOR;
+    }
+    if (key >> 11 == 0x18 && crn == 0 && crm >= 1 && crm <= 7 && read)
+        return HCR_TID3;
+    if (key >> 14 == 3 && (crn == 11 || crn == 15))
+        return HCR_TIDCP;
+    return 0;
+}
+
+/* The same for cache and TLB maintenance. */
+static uint64_t system_op_traps(unsigned key)
+{
+    unsigned crn = key >> 7 & 15, crm = key >> 3 & 15;
+
+    if (crn == 8 || crn == 9)
+        return HCR_TTLB | (crm == 3 || crm == 2 ? HCR_TTLBIS :
+                           crm == 1 || crm == 5 ? HCR_TTLBOS : 0);
+    switch (key) {
+    case SR(1, 0, 7, 6, 2): case SR(1, 0, 7, 10, 2): case SR(1, 0, 7, 14, 2):
+        return HCR_TSW;
+    case SR(1, 0, 7, 6, 1): case SR(1, 3, 7, 10, 1): case SR(1, 3, 7, 12, 1):
+    case SR(1, 3, 7, 13, 1): case SR(1, 3, 7, 14, 1):
+        return HCR_TPC;
+    case SR(1, 0, 7, 1, 0): return HCR_TPU | HCR_TICAB;
+    case SR(1, 0, 7, 5, 0): case SR(1, 3, 7, 5, 1): case SR(1, 3, 7, 11, 1):
+        return HCR_TPU | HCR_TOCU;
+    case SR(1, 3, 7, 4, 1): return HCR_TDZ;
+    }
+    return 0;
+}
+
+/* CPTR_ELx.TCPAC traps accesses to the FP controls of lower levels. */
+static unsigned fp_control_trap(const struct cpu *cpu, unsigned key)
+{
+    if (key == SR(3, 0, 1, 0, 2) && cpu->el == 1 && cpu->m->start_el >= 2 &&
+        (cpu->cptr[2] >> 31 & 1))
+        return 2;
+    if ((key == SR(3, 0, 1, 0, 2) || key == SR(3, 4, 1, 1, 2)) && cpu->el < 3 &&
+        cpu->m->start_el >= 3 && (cpu->cptr[3] >> 31 & 1))
+        return 3;
+    return 0;
+}
+
 static bool fp_register(unsigned key)
 {
     return key == SR(3, 3, 4, 4, 0) || key == SR(3, 3, 4, 4, 1);
@@ -372,6 +434,10 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
     if (key == SR(3, 7, 14, 2, 0) || key == SR(3, 7, 14, 2, 1) || key == SR(3, 7, 14, 2, 2))
         if (cpu->el < 3)
             return STEP_UNDEF;
+    if (fp_control_trap(cpu, key))
+        return sysreg_trap(cpu, insn, fp_control_trap(cpu, key));
+    if (cpu->m->start_el >= 2 && cpu->el < 2 && (cpu->hcr & register_traps(key, read)))
+        return sysreg_trap(cpu, insn, 2);
     if (cpu->m->start_el >= 2 && cpu->el < 2) {     /* physical timer traps to EL2 */
         if (key == SR(3, 3, 14, 0, 1) && !(cpu->cnthctl & 1))
             return sysreg_trap(cpu, insn, 2);
@@ -456,6 +522,10 @@ static enum step_result system_op(struct cpu *cpu, uint32_t insn)
 
     if (bit(insn, 21) || cpu->el < minimum_el(key))
         return STEP_UNDEF;                  /* no SYSL is implemented */
+    if (cpu->el == 0 && !(sctlr & (key == SR(1, 3, 7, 4, 1) ? SCTLR_DZE : SCTLR_UCI)))
+        return sysreg_trap(cpu, insn, 0);
+    if (cpu->m->start_el >= 2 && cpu->el < 2 && (cpu->hcr & system_op_traps(key)))
+        return sysreg_trap(cpu, insn, 2);
     if ((key >> 7 & 15) == 8 || (key >> 7 & 15) == 9) {
         unsigned op1 = key >> 11 & 7;
 
@@ -469,16 +539,12 @@ static enum step_result system_op(struct cpu *cpu, uint32_t insn)
     case SR(1, 3, 7, 5, 1):                 /* IC IVAU */
     case SR(1, 3, 7, 10, 1): case SR(1, 3, 7, 11, 1): case SR(1, 3, 7, 12, 1):
     case SR(1, 3, 7, 13, 1): case SR(1, 3, 7, 14, 1):   /* DC CVAC, CVAU, CVAP, CVADP, CIVAC */
-        if (cpu->el == 0 && !(sctlr & SCTLR_UCI))
-            return sysreg_trap(cpu, insn, 0);
         return cache_op(cpu, arg, false);
     case SR(1, 0, 7, 6, 1):                 /* DC IVAC */
         return cache_op(cpu, arg, true);
     case SR(1, 3, 7, 4, 1): {               /* DC ZVA */
         uint8_t zero[16] = { 0 };
 
-        if (cpu->el == 0 && !(sctlr & SCTLR_DZE))
-            return sysreg_trap(cpu, insn, 0);
         arg &= ~63ull;
         for (unsigned i = 0; i < 64; i += 16)
             if (!mem_store(cpu, arg + i, 16, zero, cpu->idx))
@@ -566,6 +632,8 @@ static enum step_result wait_event(struct cpu *cpu, unsigned ti, unsigned rt)
         target = 1;
     else if (cpu->el < 2 && cpu->m->start_el >= 2 && (cpu->hcr & (wfe ? HCR_TWE : HCR_TWI)))
         target = 2;
+    else if (cpu->el < 3 && cpu->m->start_el >= 3 && (cpu->scr & (wfe ? SCR_TWE : SCR_TWI)))
+        target = 3;
     if (target) {
         trap(cpu, EC_WFX, 1u << 24 | 0xeu << 20 | ti);
         cpu->trap.target_el = target;

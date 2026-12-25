@@ -19,17 +19,23 @@ function(guest_program name source)
     COMMAND ${AARCH64_CC} -nostdlib -static -no-pie -Wl,--build-id=none,--no-warn-rwx-segments
             -march=armv8-a+crc -I${ASM_DIR} -Wa,-I${ASM_DIR}
             -T ${ASM_DIR}/link.ld -o ${name}.elf ${source}
-    DEPENDS ${source} ${ASM_DIR}/common.inc ${ASM_DIR}/cases.inc ${ASM_DIR}/link.ld
+    DEPENDS ${source} ${ASM_DIR}/common.inc ${ASM_DIR}/cases.inc ${ASM_DIR}/hyp.inc
+            ${ASM_DIR}/link.ld
     VERBATIM)
   add_custom_target(${name} ALL DEPENDS ${name}.elf)
 endfunction()
 
+# An optional second argument gives the exception level to start at.
 function(guest_test name)
-  add_test(NAME ${name} COMMAND g6emu ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
+  set(level ${ARGV1})
+  if(NOT level)
+    set(level 1)
+  endif()
+  add_test(NAME ${name} COMMAND g6emu -e ${level} ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
   if(QEMU_SYSTEM)
     add_test(NAME ${name}_vs_qemu
       COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/run.sh $<TARGET_FILE:g6emu>
-              ${QEMU_SYSTEM} ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
+              ${QEMU_SYSTEM} ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf ${level})
   endif()
 endfunction()
 
@@ -40,6 +46,11 @@ set_tests_properties(hello PROPERTIES PASS_REGULAR_EXPRESSION "hello from Tensor
 foreach(name mops system)
   guest_program(${name} ${ASM_DIR}/${name}.S)
   guest_test(${name})
+endforeach()
+
+foreach(level 2 3)
+  guest_program(el${level} ${ASM_DIR}/el${level}.S)
+  guest_test(el${level} ${level})
 endforeach()
 
 guest_program(known ${ASM_DIR}/known.S)

@@ -34,8 +34,8 @@ static enum step_result exception(struct cpu *cpu, uint32_t insn)
     case 0xd4000002:                                    /* HVC */
         if (cpu->el >= 1 && m->psci == PSCI_HVC && m->start_el < 2)
             return psci_call(cpu);
-        if (cpu->el == 0 || m->start_el < 2 || (cpu->hcr & HCR_HCD) ||
-            (m->start_el == 3 && !(cpu->scr & SCR_HCE)))
+        if (cpu->el == 0 || m->start_el < 2 ||
+            (m->start_el == 3 ? !(cpu->scr & SCR_HCE) : (cpu->hcr & HCR_HCD) != 0))
             return STEP_UNDEF;
         res = trap(cpu, EC_HVC, imm);
         cpu->trap.target_el = 2;

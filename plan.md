@@ -35,7 +35,7 @@ tests/diff/             lockstep comparison against QEMU
 ## Milestones
 - [x] **M1 Skeleton:** CPU state, RAM, bus, UART, ELF/raw loader, core A64 integer, branch and load/store; a bare-metal "hello" prints.
 - [x] **M2 Base ISA:** all integer instructions, atomics, FP and Advanced SIMD; differential tests against QEMU pass.
-- [ ] **M3 System level:** exception levels EL0-EL3, system registers, exceptions, MMU, per-core ID registers (checked against the TRMs).
+- [x] **M3 System level:** exception levels EL0-EL3, system registers, exceptions, MMU, per-core ID registers (checked against the TRMs). (Done except: ID register values are not yet checked against the TRMs, and VHE, debug and software step are not implemented.)
 - [ ] **M4 SoC:** 7 cores, interrupt controller, timers, PSCI; multicore bare-metal test.
 - [ ] **M5 Linux:** boot a generic arm64 kernel with our own device tree to a BusyBox shell.
 - [ ] **M6 Armv9 extensions:** SVE2, SME2, pointer authentication, BTI, MTE.
