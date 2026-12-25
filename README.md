@@ -22,3 +22,7 @@ Needs gcc, cmake and ninja. The tests also need `aarch64-linux-gnu-gcc`,
 
 The `random*` tests run generated programs on both g6emu and QEMU and require
 identical output.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
