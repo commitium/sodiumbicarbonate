@@ -1,5 +1,6 @@
-/* Firmware calls (PSCI and SMCCC), answered by the emulator itself. */
+/* Firmware calls (PSCI, SMCCC and random numbers), answered by the emulator itself. */
 #include <stdio.h>
+#include <sys/random.h>
 
 #include "soc/machine.h"
 
@@ -13,6 +14,8 @@ enum {
     CPU_OFF = 0x84000002, CPU_ON_32 = 0x84000003, AFFINITY_INFO_32 = 0x84000004,
     MIGRATE_INFO_TYPE = 0x84000006, SYSTEM_OFF = 0x84000008, SYSTEM_RESET = 0x84000009,
     PSCI_FEATURES = 0x8400000a, SME_SYNC = 0x81000010,
+    TRNG_VERSION = 0x84000050, TRNG_FEATURES = 0x84000051, TRNG_GET_UUID = 0x84000052,
+    TRNG_RND_32 = 0x84000053,
 };
 #define CALL_64 0x40000000u     /* set in the 64-bit variants of a function ID */
 
@@ -65,6 +68,30 @@ static int64_t cpu_suspend(struct cpu *cpu, uint64_t state, uint64_t entry, uint
     return PSCI_SUCCESS;
 }
 
+/*
+ * Up to three registers full of random bits (Arm DEN0098), the first ones in x3.
+ * Without this Linux has no source of them, as time is the same in every run.
+ */
+static int64_t random_bits(struct cpu *cpu, bool wide)
+{
+    unsigned width = wide ? 64 : 32;
+    uint64_t wanted = cpu->x[1], v[3];
+
+    if (!wide)
+        wanted &= 0xffffffff;
+    if (!wanted || wanted > 3 * width)
+        return -2;                      /* invalid parameters */
+    if (getrandom(v, sizeof(v), 0) != sizeof(v))
+        return -3;                      /* no entropy */
+    for (unsigned i = 0; i < 3; i++) {
+        unsigned n = wanted < width ? (unsigned)wanted : width;
+
+        cpu->x[3 - i] = n == 64 ? v[i] : v[i] & ((1ull << n) - 1);
+        wanted -= n;
+    }
+    return 0;
+}
+
 enum step_result psci_call(struct cpu *cpu)
 {
     struct machine *m = cpu->m;
@@ -103,6 +130,25 @@ enum step_result psci_call(struct cpu *cpu)
          */
         if (m->board->firmware_smc)
             result = PSCI_SUCCESS;
+        break;
+    case TRNG_VERSION:
+        result = 0x10000;               /* 1.0 */
+        break;
+    case TRNG_FEATURES:
+        switch ((uint32_t)cpu->x[1]) {
+        case TRNG_VERSION: case TRNG_FEATURES: case TRNG_GET_UUID: case TRNG_RND_32:
+        case TRNG_RND_32 | CALL_64:
+            result = 0;
+        }
+        break;
+    case TRNG_GET_UUID:                 /* made up */
+        cpu->x[1] = 0x4cc24a8f;
+        cpu->x[2] = 0x92b5e0d1;
+        cpu->x[3] = 0x6c1f3e77;
+        result = 0x36cd1e02;
+        break;
+    case TRNG_RND_32: case TRNG_RND_32 | CALL_64:
+        result = random_bits(cpu, function & CALL_64);
         break;
     case SYSTEM_OFF: case SYSTEM_RESET:
         if (m->verbose)

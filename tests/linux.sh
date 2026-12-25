@@ -33,6 +33,7 @@ LC_ALL=C sh "$tmp/host" > "$tmp/expected" 2>/dev/null
     cat "$tmp/work"
     cat <<'EXTRA'
 echo END
+dmesg | grep -o 'crng init done'
 /regs
 /mte_user
 /perf_user
@@ -79,6 +80,7 @@ check() { grep -qE "$1" "$tmp/log" || { echo "missing: $1"; ok=false; }; }
 check '^cores 7$'
 check '^C1-Ultra 1, C1-Pro 6$'
 check '^registers fine$'
+check '^crng init done$'            # with the firmware's random numbers
 check '^memory tagging works$'
 check '^performance counters work$'
 check '^slept [34]$'
