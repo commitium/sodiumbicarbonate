@@ -40,7 +40,7 @@ int main(int argc, char **argv)
     unsigned long words = argc > 1 ? strtoul(argv[1], NULL, 0) : 300000;
     unsigned tested = 0, bad = 0;
 
-    if (!machine_init(&m, &board_virt, 1, 16 << 20, 1))
+    if (!machine_init(&m, &board_virt, 1, 16 << 20, 1, NULL))
         return 1;
     /* Random words, half of them near a known encoding. */
     for (unsigned long i = 0; i < words; i++) {

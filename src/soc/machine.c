@@ -33,9 +33,9 @@ static bool stub_write(void *opaque, uint64_t offset, unsigned size, uint64_t va
 }
 
 bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
-                  uint64_t ram_size, unsigned start_el)
+                  uint64_t ram_size, unsigned start_el, const char *disk)
 {
-    struct device devices[4];
+    struct device devices[6];
 
     *m = (struct machine){ .board = board, .ncpus = ncpus, .start_el = start_el };
     m->cpus = calloc(ncpus, sizeof(*m->cpus));
@@ -45,15 +45,19 @@ bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
         cpu_reset(&m->cpus[i], m, i, 0, start_el);
     gic_init(&m->gic, m, board->nirqs);
     uart_init(&m->uart, board->uart_kind, stdout, &m->gic, board->uart_irq);
+    if (!disk_init(&m->disk, disk, &m->bus, &m->gic, board->disk_irq))
+        return false;
     devices[0] = gic_dist_device(&m->gic, board->gicd);
     devices[1] = gic_redist_device(&m->gic, board->gicr, ncpus);
     devices[2] = uart_device(&m->uart, board->uart);
+    devices[3] = disk_config_device(&m->disk, board->disk);
+    devices[4] = disk_window_device(&m->disk, board->disk);
     /* Last, so that it only gets what nothing else claims. */
-    devices[3] = (struct device){
+    devices[5] = (struct device){
         .name = "stub", .base = board->stub_base, .size = board->stub_size, .opaque = m,
         .read = stub_read, .write = stub_write,
     };
-    for (unsigned i = 0; i < 4; i++)
+    for (unsigned i = 0; i < 6; i++)
         if (!bus_add_device(&m->bus, &devices[i]))
             return false;
     m->psci = start_el == 3 ? PSCI_NONE
@@ -63,6 +67,7 @@ bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
 
 void machine_free(struct machine *m)
 {
+    disk_free(&m->disk);
     bus_free(&m->bus);
     free(m->cpus);
 }

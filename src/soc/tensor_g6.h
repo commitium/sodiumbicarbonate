@@ -24,6 +24,8 @@ struct board {
     enum uart_kind uart_kind;
     uint64_t uart;
     unsigned uart_irq;
+    uint64_t disk;                  /* the disk's PCI bus, see disk.h */
+    unsigned disk_irq;
     uint64_t ram_base, ram_size;    /* ram_size is only the default */
     /* A range where unknown hardware reads as zero instead of faulting. */
     uint64_t stub_base, stub_size;

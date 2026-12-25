@@ -5,9 +5,10 @@ Tensor G6 (Pixel 11). See [plan.md](plan.md) for the milestones.
 
 **Status: M7 done, M8 open.** It boots the Pixel 11's own kernel
 (Android 17, Linux 6.18), with Google's device tree for the chip, to a shell on
-all seven cores. That is the kernel only, not Android: no storage, display, GPU,
+all seven cores. That is the kernel only, not Android: no UFS storage, display, GPU,
 TPU or any other Pixel hardware beyond the cores, interrupt controller, timers
-and serial port is modelled.
+and serial port is modelled. There can be a virtio disk, which the phone does not
+have, but for which Google publishes drivers.
 
 All A64 integer, atomic, floating-point and Advanced SIMD instructions up to the
 Armv8.8/9.3 baseline are implemented, plus pointer authentication (QARMA3), BTI,
@@ -32,7 +33,7 @@ register values are guesses, as Arm's manuals for the cores could not be read.
 ## Build and test
 
 Needs gcc, cmake and ninja. The tests also need `aarch64-linux-gnu-gcc`,
-`qemu-system-aarch64` and Python 3.
+`qemu-system-aarch64` and Python 3, and those that boot Linux e2fsprogs.
 
     cmake -B build -G Ninja && cmake --build build
     ctest --test-dir build
@@ -53,6 +54,10 @@ For the Pixel 11's kernel, which needs that root file system too (and `lz4`):
 This changes the serial console in the device tree to use a generic driver,
 because nothing models the firmware that controls clocks, power and pins. `-v`
 lists accesses to unknown hardware, which otherwise reads as zero.
+
+`-b FILE` adds a disk, `/dev/vda`. The Pixel's kernel needs `virtio_*.ko` from
+`images/pixel` for it; `tests/linux.sh` shows how to add files to the ramdisk and
+load them. The guest writes to the file itself.
 
 Ctrl-A x quits. Run `cmake -B build` again afterwards to add the boot tests.
 `build/g6emu` without arguments lists the options.

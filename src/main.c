@@ -22,6 +22,7 @@ static void usage(const char *argv0)
             "       %s [options] -k Image [-i initramfs] [-d dtb] [-c cmdline]\n"
             "  -k FILE  boot an arm64 Linux kernel Image\n"
             "  -i FILE  initial ramdisk\n"
+            "  -b FILE  disk image; the guest can write to it\n"
             "  -d FILE  be a Pixel 11, with this Tensor G6 device tree (malibu-b0.dtb)\n"
             "  -c TEXT  kernel command line \n"
             "  -s N     number of cores, 1 to %d\n"
@@ -102,7 +103,7 @@ static bool setup_linux(struct machine *m, const char *kernel, const char *initr
 int main(int argc, char **argv)
 {
     uint64_t limit = 0, raw_addr = 0, entry, ram = 0;
-    const char *kernel = NULL, *initrd = NULL, *cmdline = NULL, *dtb = NULL;
+    const char *kernel = NULL, *initrd = NULL, *cmdline = NULL, *dtb = NULL, *disk = NULL;
     const struct board *board = &board_virt;
     unsigned cores = G6_NCORES, start_el = 1, max_vl = 16;
     bool regs = false, verbose = false;
@@ -110,10 +111,11 @@ int main(int argc, char **argv)
     enum step_result res;
     int opt, status;
 
-    while ((opt = getopt(argc, argv, "k:i:d:c:s:m:e:a:n:V:rv")) != -1) {
+    while ((opt = getopt(argc, argv, "k:i:b:d:c:s:m:e:a:n:V:rv")) != -1) {
         switch (opt) {
         case 'k': kernel = optarg; break;
         case 'i': initrd = optarg; break;
+        case 'b': disk = optarg; break;
         case 'd': dtb = optarg; board = &board_pixel; break;
         case 'c': cmdline = optarg; break;
         case 's': cores = (unsigned)strtoul(optarg, NULL, 0); break;
@@ -137,7 +139,7 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return EXIT_USAGE;
     }
-    if (!machine_init(&m, board, cores, ram, start_el)) {
+    if (!machine_init(&m, board, cores, ram, start_el, disk)) {
         fprintf(stderr, "cannot set up the machine\n");
         return 1;
     }

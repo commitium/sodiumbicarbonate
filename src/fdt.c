@@ -120,6 +120,37 @@ static void cpus(struct builder *b, const struct machine *m)
     end(b);
 }
 
+/* The PCI bus with the disk. The GIC's node decides how to write addresses and interrupts there. */
+static void disk(struct builder *b, const struct machine *m, unsigned gic_address_cells,
+                 unsigned gic_interrupt_cells)
+{
+    uint64_t base = m->board->disk, window = base + DISK_CONFIG_SIZE;
+    uint32_t map[16] = { 0, 0, 0, 1, PHANDLE_GIC };     /* INTA of every device */
+    unsigned n = 5 + gic_address_cells;
+    char name[32];
+
+    if (m->disk.file < 0)
+        return;
+    map[n] = SPI;
+    map[n + 1] = m->board->disk_irq - 32;
+    map[n + 2] = LEVEL_HIGH;
+    snprintf(name, sizeof(name), "pcie@%llx", (unsigned long long)base);
+    begin(b, name);
+    prop_string(b, "compatible", "pci-host-ecam-generic");
+    prop_string(b, "device_type", "pci");
+    CELLS(b, "reg", HI(base), LO(base), 0, DISK_CONFIG_SIZE);
+    CELLS(b, "bus-range", 0, 0);
+    CELLS(b, "linux,pci-domain", 9);
+    CELLS(b, "#address-cells", 3);
+    CELLS(b, "#size-cells", 2);
+    CELLS(b, "ranges", 0x02000000, 0, LO(window), HI(window), LO(window), 0, DISK_WINDOW_SIZE);
+    CELLS(b, "#interrupt-cells", 1);
+    CELLS(b, "interrupt-map-mask", 0, 0, 0, 7);
+    prop_cells(b, "interrupt-map", map, n + gic_interrupt_cells);
+    prop(b, "dma-coherent", NULL, 0);
+    end(b);
+}
+
 /* Put the header, structure and strings in place; the structure is already there. */
 static size_t finish(struct builder *b, uint8_t *buf, size_t size)
 {
@@ -231,6 +262,8 @@ size_t fdt_build(const struct machine *m, uint8_t *buf, size_t size, const char 
     prop(&b, "clock-names", clock_names, sizeof(clock_names));
     end(&b);
 
+    disk(&b, m, 0, 3);
+
     end(&b);
     put32(&b, END);
 
@@ -297,7 +330,7 @@ size_t fdt_patch(const struct machine *m, const uint8_t *in, size_t len, uint8_t
     if (structure > len || nstructure > len - structure || strings > len ||
         nstrings > len - strings || !nstrings || in[strings + nstrings - 1])
         return 0;
-    b.strings_size = nstrings + 256;
+    b.strings_size = nstrings + 512;
     if (size < HEADER + RESERVE + b.strings_size || !(b.strings = malloc(b.strings_size)))
         return 0;
     b.size = size - HEADER - RESERVE - b.strings_size;
@@ -331,6 +364,8 @@ size_t fdt_patch(const struct machine *m, const uint8_t *in, size_t len, uint8_t
                 CELLS(&b, "clock-frequency", 200000000);
             }
         } else if (token == END_NODE) {
+            if (depth == 1)
+                disk(&b, m, 2, 4);
             end(&b);
             w = ELSEWHERE;
             depth--;

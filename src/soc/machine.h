@@ -4,6 +4,7 @@
 
 #include "cpu/cpu.h"
 #include "mem/bus.h"
+#include "soc/disk.h"
 #include "soc/gic.h"
 #include "soc/tensor_g6.h"
 #include "soc/uart.h"
@@ -19,6 +20,7 @@ struct machine {
     struct bus bus;
     struct gic gic;
     struct uart uart;
+    struct disk disk;
     struct cpu *cpus;
     unsigned ncpus;
     uint64_t time;          /* counter value */
@@ -32,9 +34,12 @@ struct machine {
     int exit_code;
 };
 
-/* start_el also decides which exception levels exist: 1, 2 or 3. */
+/*
+ * start_el also decides which exception levels exist: 1, 2 or 3. disk is a file
+ * name or NULL.
+ */
 bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
-                  uint64_t ram_size, unsigned start_el);
+                  uint64_t ram_size, unsigned start_el, const char *disk);
 void machine_free(struct machine *m);
 /* Run until exit, a fatal error or the per-core instruction limit (0: none). */
 enum step_result machine_run(struct machine *m, uint64_t limit);
