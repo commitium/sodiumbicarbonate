@@ -70,6 +70,15 @@ static enum step_result two_source(struct cpu *cpu, uint32_t insn)
             return STEP_UNDEF;
         r = crc32_reflected((uint32_t)a, reg_zr(cpu, bits(insn, 20, 16)), 1u << sz, poly);
         sf = false;
+    } else if (sf && opcode == 0) {     /* SUBP */
+        r = (uint64_t)(sext(reg_sp(cpu, bits(insn, 9, 5)), 56) -
+                       sext(reg_sp(cpu, bits(insn, 20, 16)), 56));
+    } else if (sf && opcode == 4) {     /* IRG */
+        set_sp(cpu, rd, true, mte_random_tag(cpu, reg_sp(cpu, bits(insn, 9, 5)), b));
+        cpu->pc += 4;
+        return STEP_OK;
+    } else if (sf && opcode == 5) {     /* GMI */
+        r = b | 1ull << (reg_sp(cpu, bits(insn, 9, 5)) >> 56 & 15);
     } else if (opcode == 12 && sf) {    /* PACGA */
         if (!pauth_generic(cpu, a, reg_sp(cpu, bits(insn, 20, 16)), &r))
             return STEP_TRAP;
@@ -259,6 +268,11 @@ enum step_result exec_dp_reg(struct cpu *cpu, uint32_t insn)
         set_zr(cpu, rd, sf, r);
     } else if ((insn & 0x7fe00000) == 0x1ac00000) {
         return two_source(cpu, insn);
+    } else if ((insn & 0xffe0fc00) == 0xbac00000) {     /* SUBPS */
+        uint64_t a = (uint64_t)sext(reg_sp(cpu, bits(insn, 9, 5)), 56);
+        uint64_t b = (uint64_t)sext(reg_sp(cpu, bits(insn, 20, 16)), 56);
+
+        set_zr(cpu, bits(insn, 4, 0), true, add_with_carry(cpu, true, a, ~b, 1, true));
     } else if ((insn & 0x7fe00000) == 0x5ac00000) {
         return one_source(cpu, insn);
     } else if ((insn & 0x1f000000) == 0x1b000000) {

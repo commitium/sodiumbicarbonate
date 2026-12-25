@@ -13,7 +13,8 @@ SCRATCH_MID = 512
 NO_REG = 99
 
 # Not data processing or memory access: covered by the system tests and Linux.
-SKIP = re.compile(r"^(B|BC|BL|BR|BLR|RET|CBN?Z|TBN?Z|ERET|SVC|HVC|SMC|HLT|BRK|DCPS\d|DRPS|MSR|"
+# LDGM and STGM: how many tags they handle is up to the core.
+SKIP = re.compile(r"^(LDGM|STGM|B|BC|BL|BR|BLR|RET|CBN?Z|TBN?Z|ERET|SVC|HVC|SMC|HLT|BRK|DCPS\d|DRPS|MSR|"
                   r"MRS|SYSL?|HINT|WF[EI]T?|YIELD|SEVL?|ESB|TSB|CSDB|PSB|CLRBHB|TCANCEL|"
                   r"NOP|DGH|UDF|BTI|SMSTART|BL?RA[AB]Z?|E?RETA[AB]|GCS\w*|STSHH|SHUH|CHKFEAT)_")
 
@@ -133,6 +134,8 @@ class Memory:
             return None                 # how the work is split is up to the core
         n = r.randrange(0, 16)
         d, s = r.randrange(0, 200), r.randrange(300, 500)
+        if is_set and bits(insn, 26, 26):               # with tags
+            n, d = n & 1 and 16, d & (r.randrange(8) and ~15 or ~7)
         regs = [(rd, ("ptr", d + n)), (rn, -n & 2**64 - 1)]
         if not is_set:
             regs.append((rs, ("ptr", s + n)))
@@ -195,6 +198,10 @@ def main():
     r = random.Random(args.seed)
     rows, features = load_table(args.table), load_features(args.features)
     memory = Memory(r)
+
+    def tagged(ptr):
+        return ptr if len(ptr) == 3 else (*ptr, r.choice([0, 5, 5, 5, 5, 5, 5, 9]))
+
     records = []
     for row in rows:
         mask, value, name, terms, excludes, ones = row
@@ -214,6 +221,11 @@ def main():
                 if fixed is None:
                     continue
                 insn, regs = fixed
+            # QEMU does not check the tags of LDAPUR and STLUR. CPY*T has a permission
+            # fault too, and either may be reported.
+            if re.match("LDAPUR|STLUR|CPYF?E[RW]?T", name):
+                regs = [(reg, (*v, 0)) if isinstance(v, tuple) else (reg, v) for reg, v in regs]
+            regs = [(reg, tagged(v) if isinstance(v, tuple) else v) for reg, v in regs]
             regs += [(NO_REG, 0)] * (3 - len(regs))
             records.append((insn, fpcr(r), r.randrange(32), regs, name))
             done += 1
@@ -227,13 +239,18 @@ def main():
         records = [records[args.only]]
 
     def quad(v):
-        return f"scratch + {v[1]}" if isinstance(v, tuple) else f"{v:#x}"
+        """A value, or a pointer that usually has the right tag (see isa_runner.S)."""
+        if not isinstance(v, tuple):
+            return f"{v:#x}"
+        return f"scratch + {v[1] + (v[2] << 56)}"
 
     with open(args.output, "w") as f:
         f.write(f"    .equ DUMP, {int(args.only is not None)}\n    .include \"isa_runner.S\"\n")
         f.write("records:\n")
         for insn, fp, s, regs, name in records:
-            f.write(f"    .word {insn:#x}, {fp:#x}, {s}, 0   // {name}\n")
+            # A failed tag check of CAS is a write in QEMU, unlike other atomics.
+            ignored = name.startswith("CAS") << 6
+            f.write(f"    .word {insn:#x}, {fp:#x}, {s}, {ignored}   // {name}\n")
             for reg, v in regs:
                 f.write(f"    .quad {reg}, {quad(v)}\n")
         f.write("records_end:\n    .balign 16\nsets:\n")
@@ -241,7 +258,7 @@ def main():
             values = [interesting(r) for _ in range(31)]
             for v in values:
                 f.write(f"    .quad {v:#x}\n")
-            f.write(f"    .quad scratch + {SCRATCH_MID}\n")
+            f.write(f"    .quad {quad(tagged(('ptr', SCRATCH_MID)))}\n")
             for _ in range(64):
                 f.write(f"    .quad {interesting(r):#x}\n")
             f.write(f"    .quad {r.getrandbits(4) << 28:#x}, 0\n")

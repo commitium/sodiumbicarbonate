@@ -13,13 +13,15 @@ bool bus_init(struct bus *bus, uint64_t ram_base, uint64_t ram_size)
     bus->ram = calloc(1, ram_size);
     bus->ram_base = ram_base;
     bus->ram_size = ram_size;
-    return bus->ram != NULL;
+    bus->tags = calloc(1, ram_size / 16);
+    return bus->ram && bus->tags;
 }
 
 void bus_free(struct bus *bus)
 {
     free(bus->ram);
-    bus->ram = NULL;
+    free(bus->tags);
+    bus->ram = bus->tags = NULL;
 }
 
 bool bus_add_device(struct bus *bus, const struct device *dev)

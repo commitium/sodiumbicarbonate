@@ -29,8 +29,8 @@ static uint64_t id_register(const struct cpu *cpu, unsigned key)
     case SR(3, 0, 0, 4, 0):         /* ID_AA64PFR0: CSV3 CSV2 DIT RAS GIC SIMD FP ELs */
         return 1ull << 60 | 1ull << 56 | 1ull << 48 | 1ull << 28 | 1ull << 24 | 1 << 20 |
                1 << 16 | (levels >= 3) << 12 | (levels >= 2) << 8 | 1 << 4 | 1;
-    case SR(3, 0, 0, 4, 1):         /* ID_AA64PFR1: SSBS BT */
-        return 2 << 4 | 1;
+    case SR(3, 0, 0, 4, 1):         /* ID_AA64PFR1: MTE SSBS BT */
+        return 3 << 8 | 2 << 4 | 1;
     case SR(3, 0, 0, 5, 0):         /* ID_AA64DFR0: two breakpoints, two watchpoints */
         return 1 << 20 | 1 << 12 | 6;
     case SR(3, 0, 0, 6, 0):         /* ID_AA64ISAR0 */
@@ -111,7 +111,6 @@ static uint64_t *pauth_key_half(struct cpu *cpu, unsigned key)
     return key & 1 ? &k->hi : &k->lo;
 }
 
-/* Registers that simply hold a value. */
 /* Does EL1 see virtual interrupts of the type that this HCR_EL2 bit routes? */
 static bool is_virtual(const struct cpu *cpu, uint64_t hcr_bit)
 {
@@ -123,6 +122,7 @@ static bool virtual_serror(const struct cpu *cpu)
     return is_virtual(cpu, HCR_AMO);
 }
 
+/* Registers that simply hold a value. */
 static uint64_t *plain_register(struct cpu *cpu, unsigned key)
 {
     unsigned el = bank_of(key);
@@ -132,6 +132,10 @@ static uint64_t *plain_register(struct cpu *cpu, unsigned key)
     switch (key) {
     case SR_BANKED(1, 0, 1): return &cpu->actlr[el];
     case SR(3, 0, 1, 0, 2): return &cpu->cpacr;
+    case SR(3, 0, 1, 0, 5): return &cpu->rgsr;
+    case SR(3, 0, 1, 0, 6): return &cpu->gcr;
+    case SR_BANKED(5, 6, 0): return &cpu->tfsr[el];
+    case SR(3, 0, 5, 6, 1): return &cpu->tfsr[0];
     case SR_BANKED(4, 0, 0): return &cpu->spsr[el];
     case SR_BANKED(4, 0, 1): return &cpu->elr[el];
     case SR(3, 4, 4, 1, 0): return &cpu->sp_el[1];
@@ -242,6 +246,7 @@ static bool read_register(struct cpu *cpu, unsigned key, uint64_t *v)
     case SR(3, 0, 0, 0, 6): *v = 0; break;                          /* REVIDR */
     case SR(3, 1, 0, 0, 0): *v = cache_size(cpu->csselr); break;    /* CCSIDR */
     case SR(3, 1, 0, 0, 1): *v = 3 << 24 | 4 << 6 | 4 << 3 | 3; break;  /* CLIDR */
+    case SR(3, 1, 0, 0, 4): *v = 4; break;                          /* GMID: 64 bytes */
     case SR(3, 1, 0, 0, 7): *v = 0; break;                          /* AIDR */
     /* CTR: caches need no maintenance for coherence (DIC, IDC); 64-byte lines. */
     case SR(3, 3, 0, 0, 1): *v = 1u << 31 | 3 << 28 | 4 << 24 | 4 << 20 | 4 << 16 | 3 << 14 | 4; break;
@@ -259,6 +264,7 @@ static bool read_register(struct cpu *cpu, unsigned key, uint64_t *v)
     case SR(3, 3, 4, 2, 1): *v = cpu->daif << 6; break;
     case SR(3, 3, 4, 2, 5): *v = (uint64_t)cpu->dit << 24; break;
     case SR(3, 3, 4, 2, 6): *v = (uint64_t)cpu->ssbs << 12; break;
+    case SR(3, 3, 4, 2, 7): *v = (uint64_t)cpu->tco << 25; break;
     case SR(3, 3, 4, 4, 0): *v = cpu->fpcr; break;
     case SR(3, 3, 4, 4, 1): *v = cpu->fp.flags; break;
     case SR(3, 0, 5, 3, 0): *v = 0; break;                          /* ERRIDR: no records */
@@ -339,6 +345,7 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
     case SR(3, 3, 4, 2, 1): cpu->daif = v >> 6 & 0xf; break;
     case SR(3, 3, 4, 2, 5): cpu->dit = v >> 24 & 1; break;
     case SR(3, 3, 4, 2, 6): cpu->ssbs = v >> 12 & 1; break;
+    case SR(3, 3, 4, 2, 7): cpu->tco = v >> 25 & 1; break;
     case SR(3, 3, 4, 4, 0): cpu_set_fpcr(cpu, (uint32_t)v); break;
     case SR(3, 3, 4, 4, 1): cpu->fp.flags = v & 0x0800009f; break;
     case SR(3, 3, 14, 0, 0): break;                         /* CNTFRQ: informational */
@@ -404,6 +411,7 @@ static uint64_t register_traps(unsigned key, bool read)
     case SR(3, 0, 1, 0, 1): return HCR_TACR;
     case SR(3, 0, 0, 0, 6): case SR(3, 1, 0, 0, 7): return HCR_TID1;
     case SR(3, 3, 0, 0, 1): return HCR_TID2;
+    case SR(3, 1, 0, 0, 4): return HCR_TID5;
     case SR(3, 1, 0, 0, 0): case SR(3, 1, 0, 0, 1): case SR(3, 2, 0, 0, 0):
         return HCR_TID2 | HCR_TID4;
     case SR(3, 0, 10, 4, 0): case SR(3, 0, 10, 4, 1): case SR(3, 0, 10, 4, 2):
@@ -434,7 +442,7 @@ static uint64_t system_op_traps(unsigned key)
     case SR(1, 0, 7, 1, 0): return HCR_TPU | HCR_TICAB;
     case SR(1, 0, 7, 5, 0): case SR(1, 3, 7, 5, 1): case SR(1, 3, 7, 11, 1):
         return HCR_TPU | HCR_TOCU;
-    case SR(1, 3, 7, 4, 1): return HCR_TDZ;
+    case SR(1, 3, 7, 4, 1): case SR(1, 3, 7, 4, 3): case SR(1, 3, 7, 4, 4): return HCR_TDZ;
     }
     return 0;
 }
@@ -480,6 +488,13 @@ static unsigned gic_trap(const struct cpu *cpu, unsigned key)
     return 3;
 }
 
+/* GCR, RGSR, TFSR_ELx and TFSRE0 */
+static bool tag_register(unsigned key)
+{
+    return key == SR(3, 0, 1, 0, 5) || key == SR(3, 0, 1, 0, 6) || key == SR(3, 0, 5, 6, 0) ||
+           key == SR(3, 0, 5, 6, 1) || key == SR(3, 4, 5, 6, 0);
+}
+
 static bool fp_register(unsigned key)
 {
     return key == SR(3, 3, 4, 4, 0) || key == SR(3, 3, 4, 4, 1);
@@ -512,6 +527,12 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
         if (cpu->m->start_el >= 2 && cpu->el < 2 && !(cpu->hcr & HCR_APK))
             return sysreg_trap(cpu, insn, 2);
         if (cpu->m->start_el >= 3 && cpu->el < 3 && !(cpu->scr & SCR_APK))
+            return sysreg_trap(cpu, insn, 3);
+    }
+    if (tag_register(key) && cpu->el < 3) {
+        if (cpu->el == 1 && cpu->m->start_el >= 2 && !(cpu->hcr & HCR_ATA))
+            return sysreg_trap(cpu, insn, 2);
+        if (cpu->m->start_el >= 3 && !(cpu->scr & SCR_ATA))
             return sysreg_trap(cpu, insn, 3);
     }
     if (cpu->m->start_el >= 2 && cpu->el < 2 && (cpu->hcr & register_traps(key, read)))
@@ -587,6 +608,41 @@ static enum step_result translate_op(struct cpu *cpu, uint64_t va, bool write,
     return STEP_OK;
 }
 
+/* DC ZVA, GVA and GZVA: zero a block, set its tags, or both. */
+static bool zero_block(struct cpu *cpu, uint64_t va, bool data, bool tags)
+{
+    static const uint8_t zero[16];
+    uint64_t block = va & ~63ull;
+
+    if (tags)
+        return mte_store_tags(cpu, block, 64, va >> 56 & 15, data, cpu->idx);
+    if (!mem_check_tags(cpu, block, 64, true, cpu->idx))
+        return false;
+    for (unsigned i = 0; i < 64; i += 16)
+        if (!mem_store(cpu, block + i, 16, zero, cpu->idx))
+            return false;
+    return true;
+}
+
+/*
+ * Cache maintenance of tags, or of data and tags, does what it would do for
+ * data: nothing but trap and fault.
+ */
+static unsigned untagged_op(unsigned key)
+{
+    switch (key) {
+    case SR(1, 0, 7, 6, 3): case SR(1, 0, 7, 6, 5): return SR(1, 0, 7, 6, 1);
+    case SR(1, 0, 7, 6, 4): case SR(1, 0, 7, 6, 6): return SR(1, 0, 7, 6, 2);
+    case SR(1, 0, 7, 10, 4): case SR(1, 0, 7, 10, 6): return SR(1, 0, 7, 10, 2);
+    case SR(1, 0, 7, 14, 4): case SR(1, 0, 7, 14, 6): return SR(1, 0, 7, 14, 2);
+    case SR(1, 3, 7, 10, 3): case SR(1, 3, 7, 10, 5): return SR(1, 3, 7, 10, 1);
+    case SR(1, 3, 7, 12, 3): case SR(1, 3, 7, 12, 5): return SR(1, 3, 7, 12, 1);
+    case SR(1, 3, 7, 13, 3): case SR(1, 3, 7, 13, 5): return SR(1, 3, 7, 13, 1);
+    case SR(1, 3, 7, 14, 3): case SR(1, 3, 7, 14, 5): return SR(1, 3, 7, 14, 1);
+    }
+    return key;
+}
+
 static enum step_result system_op(struct cpu *cpu, uint32_t insn)
 {
     unsigned key = insn >> 5 & 0xffff, rt = bits(insn, 4, 0);
@@ -595,7 +651,9 @@ static enum step_result system_op(struct cpu *cpu, uint32_t insn)
 
     if (bit(insn, 21) || cpu->el < minimum_el(key))
         return STEP_UNDEF;                  /* no SYSL is implemented */
-    if (cpu->el == 0 && !(sctlr & (key == SR(1, 3, 7, 4, 1) ? SCTLR_DZE : SCTLR_UCI)))
+    key = untagged_op(key);
+    cpu->tag_unchecked = false;
+    if (cpu->el == 0 && !(sctlr & ((key & ~7u) == SR(1, 3, 7, 4, 0) ? SCTLR_DZE : SCTLR_UCI)))
         return sysreg_trap(cpu, insn, 0);
     if (cpu->m->start_el >= 2 && cpu->el < 2 && (cpu->hcr & system_op_traps(key)))
         return sysreg_trap(cpu, insn, 2);
@@ -615,15 +673,12 @@ static enum step_result system_op(struct cpu *cpu, uint32_t insn)
         return cache_op(cpu, arg, false);
     case SR(1, 0, 7, 6, 1):                 /* DC IVAC */
         return cache_op(cpu, arg, true);
-    case SR(1, 3, 7, 4, 1): {               /* DC ZVA */
-        uint8_t zero[16] = { 0 };
-
-        arg &= ~63ull;
-        for (unsigned i = 0; i < 64; i += 16)
-            if (!mem_store(cpu, arg + i, 16, zero, cpu->idx))
-                return STEP_FAULT;
+    case SR(1, 3, 7, 4, 1): case SR(1, 3, 7, 4, 3): case SR(1, 3, 7, 4, 4):
+        if (!zero_block(cpu, arg, (key & 7) != 3, (key & 7) != 1)) {
+            cpu->fault.va = arg;            /* not where in the block it was */
+            return STEP_FAULT;
+        }
         break;
-    }
     case SR(1, 0, 7, 1, 0): case SR(1, 0, 7, 5, 0):     /* IC IALLUIS, IALLU */
     case SR(1, 0, 7, 6, 2): case SR(1, 0, 7, 10, 2): case SR(1, 0, 7, 14, 2):   /* set/way */
         break;
@@ -679,6 +734,11 @@ static enum step_result pstate_op(struct cpu *cpu, uint32_t insn)
         if (imm > 1)
             return STEP_UNDEF;
         cpu->dit = imm;
+        break;
+    case 3 << 3 | 4:                        /* TCO */
+        if (imm > 1)
+            return STEP_UNDEF;
+        cpu->tco = imm;
         break;
     case 3 << 3 | 6: case 3 << 3 | 7:       /* DAIFSet, DAIFClr */
         if (!cpu->el && !(cpu->sctlr[1] & SCTLR_UMA))

@@ -51,6 +51,17 @@ static inline bool mem_store(struct cpu *cpu, uint64_t va, unsigned size, const 
     return mem_store_slow(cpu, va, size, in, idx);
 }
 
+/*
+ * The allocation tag of a granule of 16 bytes: 0 when reading, and ignored when
+ * writing, unless the memory is tagged. A negative tag only checks for faults.
+ */
+bool mem_load_tag(struct cpu *cpu, uint64_t va, unsigned *tag, enum mmu_idx idx);
+bool mem_store_tag(struct cpu *cpu, uint64_t va, int tag, enum mmu_idx idx);
+/* Could tag checks have any effect here? */
+bool mem_tags_matter(const struct cpu *cpu, enum mmu_idx idx);
+/* Do the tag check of an access that will be made in pieces, before the first one. */
+bool mem_check_tags(struct cpu *cpu, uint64_t va, unsigned size, bool write, enum mmu_idx idx);
+
 /* A branch target with its ignored tag removed, as it goes into the PC. */
 uint64_t mmu_branch_target(const struct cpu *cpu, uint64_t va);
 

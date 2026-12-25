@@ -74,7 +74,7 @@ void cpu_reset(struct cpu *cpu, struct machine *m, unsigned index, uint64_t pc, 
 uint32_t cpu_pack_pstate(const struct cpu *cpu)
 {
     return (uint32_t)cpu->n << 31 | (uint32_t)cpu->z << 30 | (uint32_t)cpu->c << 29 |
-           (uint32_t)cpu->v << 28 | (uint32_t)cpu->dit << 24 | (uint32_t)cpu->uao << 23 |
+           (uint32_t)cpu->v << 28 | (uint32_t)cpu->tco << 25 | (uint32_t)cpu->dit << 24 | (uint32_t)cpu->uao << 23 |
            (uint32_t)cpu->pan << 22 | (uint32_t)cpu->ss << 21 | (uint32_t)cpu->il << 20 |
            (uint32_t)cpu->ssbs << 12 | cpu->btype << 10 | cpu->daif << 6 | cpu->el << 2 | cpu->spsel;
 }
@@ -92,6 +92,7 @@ enum step_result cpu_eret(struct cpu *cpu, uint64_t target)
     cpu->z = spsr >> 30 & 1;
     cpu->c = spsr >> 29 & 1;
     cpu->v = spsr >> 28 & 1;
+    cpu->tco = spsr >> 25 & 1;
     cpu->dit = spsr >> 24 & 1;
     cpu->pan = spsr >> 22 & 1;
     cpu->uao = spsr >> 23 & 1;
@@ -124,6 +125,7 @@ static void enter_exception(struct cpu *cpu, unsigned target, enum vector vec, u
     cpu->elr[target] = ret;
     cpu->daif = 0xf;
     cpu->btype = 0;
+    cpu->tco = true;
     cpu->il = cpu->ss = cpu->uao = false;
     if (target == 1 && !(cpu->sctlr[1] & SCTLR_SPAN))
         cpu->pan = true;

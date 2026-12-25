@@ -155,6 +155,8 @@ enum {
 #define HCR_API  (1ull << 41)
 #define HCR_FWB  (1ull << 46)
 #define HCR_TID4 (1ull << 49)
+#define HCR_ATA  (1ull << 56)
+#define HCR_TID5 (1ull << 58)
 #define HCR_TICAB (1ull << 50)
 #define HCR_TOCU (1ull << 52)
 #define HCR_TTLBIS (1ull << 54)
@@ -170,6 +172,10 @@ enum {
 #define SCR_TWE (1ull << 13)
 #define SCR_APK (1ull << 16)
 #define SCR_API (1ull << 17)
+#define SCR_ATA (1ull << 26)
+
+#define SCTLR_ATA0 (1ull << 42)
+#define SCTLR_ATA  (1ull << 43)
 
 /* cpu.c */
 void cpu_pstate_changed(struct cpu *cpu);   /* after changing EL, PAN or SPSel */
@@ -197,6 +203,16 @@ enum step_result exec_ldst(struct cpu *cpu, uint32_t insn);
  * filled in, if they do.
  */
 bool fp_enabled(struct cpu *cpu);
+
+/* Memory tagging. Are allocation tags accessible at this level? */
+bool mte_enabled(const struct cpu *cpu, unsigned el);
+uint64_t mte_random_tag(struct cpu *cpu, uint64_t ptr, uint64_t exclude);
+uint64_t mte_add(struct cpu *cpu, uint64_t ptr, uint64_t offset, unsigned tag_offset);
+/* Tag, and maybe zero, memory. addr and size must be multiples of 16. */
+bool mte_store_tags(struct cpu *cpu, uint64_t addr, unsigned size, unsigned tag, bool zero,
+                    enum mmu_idx idx);
+enum step_result mte_load_store(struct cpu *cpu, uint32_t insn);
+enum step_result mte_store_pair(struct cpu *cpu, uint32_t insn);
 
 /* Pointer authentication. Bit 0 is the B key; instruction keys come first. */
 enum pauth_kind { PAUTH_IA, PAUTH_IB, PAUTH_DA, PAUTH_DB, PAUTH_GA };

@@ -131,8 +131,14 @@ enum step_result exec_dp_imm(struct cpu *cpu, uint32_t insn)
         set_zr(cpu, rd, sf, result);
         break;
     }
-    default:            /* add/sub with tags (MTE): not yet */
-        return STEP_UNDEF;
+    default: {          /* ADDG, SUBG */
+        uint64_t offset = bits(insn, 21, 16) * 16;
+
+        if (!sf || !bit(insn, 23) || bit(insn, 22) || bit(insn, 29) || bits(insn, 15, 14))
+            return STEP_UNDEF;
+        set_sp(cpu, rd, true, mte_add(cpu, reg_sp(cpu, rn), opc >> 1 ? -offset : offset,
+                                      bits(insn, 13, 10)));
+    }
     }
     cpu->pc += 4;
     return STEP_OK;

@@ -7,7 +7,7 @@ struct walk {
     uint64_t pa;
     unsigned lg_size;
     bool r, w, x;
-    bool normal, global, guarded;
+    bool normal, global, guarded, tagged;
     bool clean;             /* writable, but the dirty state is not yet set */
     uint8_t attr;           /* as in MAIR_ELx */
     uint8_t share;          /* 0 none, 2 outer, 3 inner */
@@ -282,6 +282,9 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
     }
     w->lg_size = shift;
     w->attr = (uint8_t)(cpu->mair[el] >> (8 * (desc >> 2 & 7)));
+    w->tagged = w->attr == 0xf0;        /* tagged Normal Write-Back */
+    if (w->tagged)
+        w->attr = 0xff;
     w->normal = w->attr >> 4 != 0;
     /* Device and Non-cacheable memory is always outer shareable. */
     w->share = !w->normal || w->attr == 0x44 ? 2 : desc >> 8 & 3;
@@ -382,10 +385,50 @@ static bool translate(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_id
         w->x &= w2.x;
         w->normal = w2.normal;
         w->attr = w2.attr;
+        w->tagged &= w2.attr == 0xff;
         w->share = w2.share;
         if (w2.lg_size < w->lg_size)
             w->lg_size = w2.lg_size;
         w->global = false;
+    }
+    return true;
+}
+
+/* What failed tag checks do: 0 nothing, 1 fault, 2 set a flag, 3 fault on reads only. */
+static unsigned tag_check_mode(const struct cpu *cpu, enum mmu_idx idx)
+{
+    return cpu->sctlr[regime_el(idx)] >> (idx == IDX_EL0 ? 38 : 40) & 3;
+}
+
+static uint8_t *tags_at(struct cpu *cpu, const struct tlb_entry *e, uint64_t va)
+{
+    return &cpu->bus->tags[(e->pa + (va & PAGE_MASK_4K) - cpu->bus->ram_base) / 16];
+}
+
+/* Compare the tag in va with those of the bytes it leads to, all in one page. */
+static bool tags_match(struct cpu *cpu, const struct tlb_entry *e, uint64_t va, unsigned size,
+                       enum access acc, enum mmu_idx idx)
+{
+    unsigned el = regime_el(idx), upper = va >> 55 & 1, mode = tag_check_mode(cpu, idx);
+    unsigned tag = va >> 56 & 15, level = idx == IDX_EL0 ? 0 : el;
+    uint64_t tcr = cpu->tcr[el];
+    const uint8_t *tags;
+
+    if (!e->tagged || !e->host || cpu->tag_unchecked || cpu->tco || !mode ||
+        !mte_enabled(cpu, level) || !(tcr >> (el != 1 ? 20 : upper ? 38 : 37) & 1))
+        return true;
+    if ((tcr >> (el != 1 ? 30 : upper ? 58 : 57) & 1) && tag == (el == 1 && upper ? 15 : 0))
+        return true;                    /* TCMA: this tag matches everything */
+    tags = tags_at(cpu, e, va);
+    for (unsigned i = 0; i <= ((va & 15) + size - 1) / 16; i++) {
+        if (tags[i] == tag)
+            continue;
+        if (mode == 2 || (mode == 3 && acc == ACC_WRITE)) {
+            cpu->tfsr[level] |= 1ull << (el == 1 ? upper : 0);
+            return true;
+        }
+        set_fault(cpu, i ? (va & ~15ull) + 16 * i : va, FSC_TAG, acc);
+        return false;
     }
     return true;
 }
@@ -412,7 +455,8 @@ static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
     struct walk w = { .unaligned = unaligned };
 
     if ((e->normal || !unaligned) &&
-        (acc == ACC_READ ? e->tag_r : acc == ACC_WRITE ? e->tag_w : e->tag_x) == page)
+        ((acc == ACC_READ ? e->tag_r : acc == ACC_WRITE ? e->tag_w : e->tag_x) &
+         ~TLB_CHECKED) == page)
         return e;
     if (!translate(cpu, va, acc, idx, &w))
         return NULL;
@@ -427,6 +471,11 @@ static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
         else
             e->tag_x = TLB_INVALID;
     }
+    if (w.tagged && tag_check_mode(cpu, idx)) {
+        e->tag_r |= TLB_CHECKED;
+        e->tag_w |= TLB_CHECKED;
+    }
+    e->tagged = w.tagged;
     e->pa = w.pa;
     e->host = bus_ram_ptr(cpu->bus, w.pa, 4096);
     e->normal = w.normal;
@@ -516,10 +565,12 @@ bool mem_load_slow(struct cpu *cpu, uint64_t va, unsigned size, void *out, enum 
     if (!e)
         return false;
     if (off + size > 4096) {
+        struct tlb_entry low = *e;
         const uint8_t *host = e->host;
 
         e = mmu_lookup(cpu, va + first, ACC_READ, idx);
-        if (!e)
+        if (!e || !tags_match(cpu, &low, va, first, ACC_READ, idx) ||
+            !tags_match(cpu, e, va + first, size - first, ACC_READ, idx))
             return false;
         if (!host)
             return bus_failed(cpu, va, ACC_READ);
@@ -529,6 +580,8 @@ bool mem_load_slow(struct cpu *cpu, uint64_t va, unsigned size, void *out, enum 
         memcpy((uint8_t *)out + first, e->host, size - first);
         return true;
     }
+    if (!tags_match(cpu, e, va, size, ACC_READ, idx))
+        return false;
     if (e->host) {
         memcpy(out, e->host + off, size);
         return true;
@@ -555,10 +608,12 @@ bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
     if (!e)
         return false;
     if (off + size > 4096) {
+        struct tlb_entry low = *e;
         uint8_t *host = e->host;
 
         e = mmu_lookup(cpu, va + first, ACC_WRITE, idx);
-        if (!e)
+        if (!e || !tags_match(cpu, &low, va, first, ACC_WRITE, idx) ||
+            !tags_match(cpu, e, va + first, size - first, ACC_WRITE, idx))
             return false;
         if (!host)
             return bus_failed(cpu, va, ACC_WRITE);
@@ -568,6 +623,8 @@ bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
         memcpy(e->host, (const uint8_t *)in + first, size - first);
         return true;
     }
+    if (!tags_match(cpu, e, va, size, ACC_WRITE, idx))
+        return false;
     if (e->host) {
         memcpy(e->host + off, in, size);
         return true;
@@ -580,6 +637,56 @@ bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
         if (!bus_write(cpu->bus, e->pa + off + i, n, v))
             return bus_failed(cpu, va, ACC_WRITE);
     }
+    return true;
+}
+
+bool mem_tags_matter(const struct cpu *cpu, enum mmu_idx idx)
+{
+    return !cpu->tag_unchecked && !cpu->tco && tag_check_mode(cpu, idx);
+}
+
+bool mem_check_tags(struct cpu *cpu, uint64_t va, unsigned size, bool write, enum mmu_idx idx)
+{
+    enum access acc = write ? ACC_WRITE : ACC_READ;
+
+    if (!mem_tags_matter(cpu, idx))
+        return true;
+    /* Translation and permission faults come first, wherever they are. */
+    for (unsigned done = 0, n; done < size; done += n) {
+        n = 4096 - ((va + done) & PAGE_MASK_4K);
+        if (!mmu_lookup(cpu, va + done, acc, idx))
+            return false;
+    }
+    for (unsigned done = 0, n; done < size; done += n) {
+        struct tlb_entry *e = mmu_lookup(cpu, va + done, acc, idx);
+
+        n = 4096 - ((va + done) & PAGE_MASK_4K);
+        if (n > size - done)
+            n = size - done;
+        if (!e || !tags_match(cpu, e, va + done, n, acc, idx))
+            return false;
+    }
+    return true;
+}
+
+bool mem_load_tag(struct cpu *cpu, uint64_t va, unsigned *tag, enum mmu_idx idx)
+{
+    struct tlb_entry *e = mmu_lookup(cpu, va, ACC_READ, idx);
+
+    if (!e)
+        return false;
+    *tag = e->tagged && e->host ? *tags_at(cpu, e, va) : 0;
+    return true;
+}
+
+bool mem_store_tag(struct cpu *cpu, uint64_t va, int tag, enum mmu_idx idx)
+{
+    struct tlb_entry *e = mmu_lookup(cpu, va, ACC_WRITE, idx);
+
+    if (!e)
+        return false;
+    if (tag >= 0 && e->tagged && e->host)
+        *tags_at(cpu, e, va) = (uint8_t)tag;
     return true;
 }
 
@@ -601,7 +708,7 @@ bool mmu_address_translate(struct cpu *cpu, uint64_t va, bool write, enum mmu_id
         return true;
     }
     /* Attributes, address, NS and shareability. */
-    *par = (uint64_t)w.attr << 56 | 1ull << 11 | 1ull << 9 | (uint64_t)w.share << 7 |
+    *par = (uint64_t)(w.tagged ? 0xf0 : w.attr) << 56 | 1ull << 11 | 1ull << 9 | (uint64_t)w.share << 7 |
            (w.pa & ones(48) & ~PAGE_MASK_4K);
     return true;
 }

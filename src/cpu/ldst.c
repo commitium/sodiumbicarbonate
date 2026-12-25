@@ -33,6 +33,18 @@ static bool atomic_aligned(struct cpu *cpu, uint64_t addr, unsigned size, bool w
     return false;
 }
 
+/*
+ * A failed tag check of an atomic counts as a read, because a read would have
+ * failed too, but permission to write is checked before the tags are.
+ */
+static bool check_atomic_tags(struct cpu *cpu, uint64_t addr, unsigned size)
+{
+    return !mem_tags_matter(cpu, cpu->idx) ||
+           (mmu_lookup(cpu, addr, ACC_READ, cpu->idx) &&
+            mmu_lookup(cpu, addr, ACC_WRITE, cpu->idx) &&
+            mem_check_tags(cpu, addr, size, false, cpu->idx));
+}
+
 static enum step_result ok(struct cpu *cpu)
 {
     cpu->pc += 4;
@@ -45,6 +57,7 @@ static enum step_result literal(struct cpu *cpu, uint32_t insn)
     uint64_t addr = cpu->pc + (uint64_t)(sext(bits(insn, 23, 5), 19) * 4);
     uint64_t v;
 
+    cpu->tag_unchecked = true;
     if (bit(insn, 26)) {
         union vreg r = { 0 };
 
@@ -77,7 +90,9 @@ static enum step_result pair(struct cpu *cpu, uint32_t insn)
     uint64_t base, addr;
     union vreg r1 = { 0 }, r2 = { 0 };
 
-    /* opc 1 without L is STGP (MTE), and there is no non-temporal LDPSW. */
+    if (ldpsw && !is_load && mode)
+        return mte_store_pair(cpu, insn);
+    /* There is no non-temporal LDPSW. */
     if (opc == 3 || (ldpsw && (!is_load || mode == 0)))
         return STEP_UNDEF;
     /* CONSTRAINED UNPREDICTABLE forms are treated as undefined. */
@@ -89,6 +104,9 @@ static enum step_result pair(struct cpu *cpu, uint32_t insn)
 
     base = reg_sp(cpu, rn);
     addr = mode == 1 ? base : base + offset;
+    cpu->tag_unchecked = rn == 31 && !writeback;
+    if (!mem_check_tags(cpu, addr, 2 * size, !is_load, cpu->idx))
+        return STEP_FAULT;
     if (is_load) {
         if (!mem_load(cpu, addr, size, &r1, cpu->idx) ||
             !mem_load(cpu, addr + size, size, &r2, cpu->idx))
@@ -155,7 +173,8 @@ static enum step_result atomic_op(struct cpu *cpu, uint32_t insn)
     if (!check_sp(cpu, rn))
         return STEP_TRAP;
     addr = reg_sp(cpu, rn);
-    if (!atomic_aligned(cpu, addr, bytes, op != 0xc) || !load(cpu, addr, bytes, &old))
+    if (!atomic_aligned(cpu, addr, bytes, op != 0xc) ||
+        (op != 0xc && !check_atomic_tags(cpu, addr, bytes)) || !load(cpu, addr, bytes, &old))
         return STEP_FAULT;
     val = reg_zr(cpu, rs) & ones(width);
     switch (op) {
@@ -196,6 +215,7 @@ static enum step_result load_authenticated(struct cpu *cpu, uint32_t insn)
     if (!pauth_auth(cpu, &addr, 0, bit(insn, 23) ? PAUTH_DB : PAUTH_DA))
         return STEP_TRAP;
     addr += (uint64_t)offset;
+    cpu->tag_unchecked = rn == 31 && !writeback;
     if (!load(cpu, addr, 8, &v))
         return STEP_FAULT;
     if (writeback)
@@ -218,6 +238,7 @@ static enum step_result single(struct cpu *cpu, uint32_t insn)
             return STEP_UNDEF;
         scale = 4;
     }
+    cpu->tag_unchecked = rn == 31;
     if (bit(insn, 24)) {                        /* unsigned scaled immediate */
         offset = (uint64_t)bits(insn, 21, 10) << scale;
     } else if (!bit(insn, 21)) {                /* signed 9-bit immediate */
@@ -231,6 +252,7 @@ static enum step_result single(struct cpu *cpu, uint32_t insn)
                 idx = IDX_EL0;
         }
         writeback = type & 1;
+        cpu->tag_unchecked &= !writeback;
         post = type == 1;
         prefetch_ok = type == 0;                /* PRFUM */
     } else if (bits(insn, 11, 10) == 2) {       /* register offset */
@@ -242,6 +264,7 @@ static enum step_result single(struct cpu *cpu, uint32_t insn)
         if (!(option & 1))                      /* UXTW or SXTW */
             m = option & 4 ? (uint64_t)sext(m, 32) : (uint32_t)m;
         offset = m << (bit(insn, 12) ? scale : 0);
+        cpu->tag_unchecked = false;
     } else if (bits(insn, 11, 10) == 0) {
         return atomic_op(cpu, insn);
     } else {
@@ -290,6 +313,7 @@ static enum step_result rcpc_unscaled(struct cpu *cpu, uint32_t insn)
     if (!check_sp(cpu, rn))
         return STEP_TRAP;
     addr = reg_sp(cpu, rn) + (uint64_t)sext(bits(insn, 20, 12), 9);
+    cpu->tag_unchecked = rn == 31;
     if (!atomic_aligned(cpu, addr, 1u << size, opc == 0) ||
         transfer(cpu, addr, size, opc, bits(insn, 4, 0), cpu->idx) != STEP_OK)
         return STEP_FAULT;
@@ -309,7 +333,9 @@ static enum step_result compare_swap(struct cpu *cpu, uint32_t insn, bool is_pai
     if (!check_sp(cpu, rn))
         return STEP_TRAP;
     addr = reg_sp(cpu, rn);
-    if (!atomic_aligned(cpu, addr, bytes * count, true))
+    cpu->tag_unchecked = rn == 31;
+    if (!atomic_aligned(cpu, addr, bytes * count, true) ||
+        !check_atomic_tags(cpu, addr, bytes * count))
         return STEP_FAULT;
     for (unsigned i = 0; i < count; i++) {
         if (!load(cpu, addr + i * bytes, bytes, &old[i]))
@@ -345,6 +371,7 @@ static enum step_result exclusive(struct cpu *cpu, uint32_t insn)
     if (!check_sp(cpu, rn))
         return STEP_TRAP;
     addr = reg_sp(cpu, rn);
+    cpu->tag_unchecked = rn == 31;
     if (!atomic_aligned(cpu, addr, bytes * count, !is_load))
         return STEP_FAULT;
 
@@ -369,6 +396,8 @@ static enum step_result exclusive(struct cpu *cpu, uint32_t insn)
     }
     /* Memory that changed and changed back is accepted, unlike on hardware. */
     bool pass = cpu->excl_valid && cpu->excl_addr == addr && cpu->excl_size == bytes * count;
+    if (pass && !mem_check_tags(cpu, addr, bytes * count, true, cpu->idx))
+        return STEP_FAULT;
     for (unsigned i = 0; pass && i < count; i++) {
         uint64_t now;
 
@@ -413,6 +442,9 @@ static enum step_result simd_multiple(struct cpu *cpu, uint32_t insn)
     if (!check_sp(cpu, rn))
         return STEP_TRAP;
     base = addr = reg_sp(cpu, rn);
+    cpu->tag_unchecked = rn == 31 && !post;
+    if (!mem_check_tags(cpu, addr, rpt * selem * elements * bytes, !is_load, cpu->idx))
+        return STEP_FAULT;
     if (!is_load)
         for (unsigned i = 0; i < rpt * selem; i++)
             r[i] = cpu->vr[(rt + i) % 32];
@@ -477,6 +509,9 @@ static enum step_result simd_single(struct cpu *cpu, uint32_t insn)
         return STEP_TRAP;
     bytes = 1u << scale;
     base = addr = reg_sp(cpu, rn);
+    cpu->tag_unchecked = rn == 31 && !post;
+    if (!mem_check_tags(cpu, addr, selem * bytes, !is_load, cpu->idx))
+        return STEP_FAULT;
     for (unsigned i = 0; i < selem; i++, addr += bytes) {
         r[i] = cpu->vr[(rt + i) % 32];
         if (replicate) {
@@ -510,6 +545,8 @@ enum step_result exec_ldst(struct cpu *cpu, uint32_t insn)
         return single(cpu, insn);
     if ((insn & 0x3f000000) == 0x08000000)
         return exclusive(cpu, insn);
+    if ((insn & 0xff200000) == 0xd9200000)
+        return mte_load_store(cpu, insn);
     if ((insn & 0x3f200c00) == 0x19000000)
         return rcpc_unscaled(cpu, insn);
     if ((insn & 0xbf200000) == 0x0c000000)

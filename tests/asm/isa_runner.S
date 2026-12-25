@@ -4,9 +4,11 @@
  * runs at EL1 on SP_EL0; the BRK after it (or the exception it causes) enters
  * the handler on SP_EL1, which points at the output frame.
  *
- * Frame: x0-x30, sp, v0-v31, nzcv, fpsr, esr, elr, far, pad, scratch memory.
+ * Frame: x0-x30, sp, v0-v31, nzcv, fpsr, esr, elr, far, rgsr, scratch memory and
+ * its tags. That memory is tagged 5, except for some granules with 9; tag 0 in a
+ * pointer matches everything (TCMA), which is what the runner itself relies on.
  */
-    .arch   armv8.5-a+crc
+    .arch   armv8.5-a+crc+memtag
     .equ    UART, 0x09000000
     .equ    F_V, 256
     .equ    F_NZCV, 768
@@ -16,7 +18,8 @@
     .equ    F_FAR, 800
     .equ    F_MEM, 816
     .equ    MEM_SIZE, 1024
-    .equ    FRAME, F_MEM + MEM_SIZE
+    .equ    F_TAGS, F_MEM + MEM_SIZE
+    .equ    FRAME, F_TAGS + MEM_SIZE / 16
     .equ    SET_SIZE, 784
 
     .section .text.start, "ax"
@@ -28,9 +31,9 @@ _start:
     mov     x0, #3 << 20
     msr     cpacr_el1, x0
     /* Identity map: 1 GB of Device memory, then 1 GB of Normal memory. */
-    ldr     x0, =0xff00             /* attribute 0 Device, 1 Normal */
+    ldr     x0, =0xf000             /* attribute 0 Device, 1 Normal and tagged */
     msr     mair_el1, x0
-    ldr     x0, =0x200003519        /* 39-bit addresses, 4K, 40-bit output */
+    ldr     x0, =0x0200002200003519 /* 39-bit addresses, 4K, 40-bit output, TBI, TCMA */
     msr     tcr_el1, x0
     ldr     x0, =table
     msr     ttbr0_el1, x0
@@ -49,7 +52,7 @@ _start:
     dsb     sy
     isb
     mrs     x0, sctlr_el1
-    ldr     x1, =0x2c8003005        /* MSCEn, EnIA, EnIB, EnDA, EnDB, I, C, M */
+    ldr     x1, =0x0d02c8003005     /* ATA, ATA0, TCF, MSCEn, EnIA, EnIB, EnDA, EnDB, I, C, M */
     orr     x0, x0, x1
     bic     x0, x0, #2
     msr     sctlr_el1, x0
@@ -90,6 +93,22 @@ next:
     stp     x7, x8, [x5], #16
     subs    x2, x2, #16
     b.ne    1b
+
+    ldr     x5, =scratch
+    mov     x2, #0
+1:  mov     x7, #5 << 56
+    mov     x8, #9 << 56
+    tst     x2, #0x70
+    csel    x7, x7, x8, ne
+    stg     x7, [x5], #16
+    add     x2, x2, #16
+    cmp     x2, #MEM_SIZE
+    b.ne    1b
+    mov     x7, #0x2345
+    lsl     x7, x7, #8
+    msr     rgsr_el1, x7
+    mov     x7, #0x0412             /* excluded tags */
+    msr     gcr_el1, x7
 
     ldr     x5, =stub
     ldr     w1, [x20]
@@ -167,17 +186,31 @@ handler:
     str     x0, [sp, #F_NZCV]
     str     x1, [sp, #F_FPSR]
     mrs     x0, esr_el1
+    mov     w0, w0                  /* QEMU sign-extends it for tag check faults */
+    ldr     x1, =current
+    ldr     x1, [x1]
+    ldr     w1, [x1, #12]           /* bits not to compare */
+    bic     w0, w0, w1
     mrs     x1, elr_el1
     str     x0, [sp, #F_ESR]
     str     x1, [sp, #F_ELR]
     mrs     x2, far_el1
     str     x2, [sp, #F_FAR]
-    str     xzr, [sp, #F_FAR + 8]
+    mrs     x2, rgsr_el1
+    str     x2, [sp, #F_FAR + 8]
     ldr     x0, =scratch
     add     x1, sp, #F_MEM
     mov     x2, #MEM_SIZE
 1:  ldp     x3, x4, [x0], #16
     stp     x3, x4, [x1], #16
+    subs    x2, x2, #16
+    b.ne    1b
+    ldr     x0, =scratch
+    mov     x2, #MEM_SIZE
+1:  ldg     x3, [x0]
+    lsr     x3, x3, #56
+    strb    w3, [x1], #1
+    add     x0, x0, #16
     subs    x2, x2, #16
     b.ne    1b
 

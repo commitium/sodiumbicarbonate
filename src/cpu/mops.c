@@ -27,17 +27,31 @@ static enum mmu_idx access_idx(const struct cpu *cpu, bool unprivileged)
     return unprivileged && cpu->el == 1 && !cpu->uao ? IDX_EL0 : cpu->idx;
 }
 
-static bool copy_bytes(struct cpu *cpu, uint64_t dst, uint64_t src, uint64_t n, bool backward,
-                       enum mmu_idx ridx, enum mmu_idx widx)
+/*
+ * Returns how many bytes were copied, fewer than n if there was a fault. A
+ * failed tag check can stop it anywhere, and an overlapping copy cannot redo
+ * what it has done, so the caller must record that progress.
+ */
+static uint64_t copy_bytes(struct cpu *cpu, uint64_t dst, uint64_t src, uint64_t n, bool backward,
+                           enum mmu_idx ridx, enum mmu_idx widx)
 {
     for (uint64_t i = 0; i < n; i++) {
         uint64_t k = backward ? n - 1 - i : i;
         uint8_t b;
 
         if (!mem_load(cpu, src + k, 1, &b, ridx) || !mem_store(cpu, dst + k, 1, &b, widx))
-            return false;
+            return i;
     }
-    return true;
+    return n;
+}
+
+/* SETG* needs a destination and size that are multiples of 16. */
+static bool granule_aligned(struct cpu *cpu, uint64_t dst, uint64_t n)
+{
+    if (!n || !((dst | n) & 15))
+        return true;
+    cpu->fault = (struct mem_fault){ .va = dst, .fsc = FSC_ALIGNMENT, .write = true };
+    return false;
 }
 
 static void clear_flags(struct cpu *cpu)
@@ -49,23 +63,28 @@ enum step_result exec_mops(struct cpu *cpu, uint32_t insn)
 {
     unsigned rd = bits(insn, 4, 0), rn = bits(insn, 9, 5), rs = bits(insn, 20, 16);
     unsigned op1 = bits(insn, 23, 22), op2 = bits(insn, 15, 12);
-    bool set = op1 == 3, memmove_form = bit(insn, 26);
+    bool set = op1 == 3, memmove_form = bit(insn, 26), tag;
     unsigned stage = set ? op2 >> 2 : op1;      /* prologue, main, epilogue */
     uint64_t limit = set || !memmove_form ? 0x7fffffffffffffffull : 0x007fffffffffffffull;
     enum mmu_idx widx = access_idx(cpu, op2 & 1), ridx = access_idx(cpu, op2 & 2);
-    uint64_t n, chunk, d, s;
+    uint64_t n, chunk, done, d, s;
 
-    if (bits(insn, 31, 30) || (set && (memmove_form || stage == 3)))
+    if (bits(insn, 31, 30) || (set && stage == 3))
         return STEP_UNDEF;
     if (rd == rn || rd == rs || rn == rs || rd == 31 || rn == 31 || (!set && rs == 31))
         return STEP_UNDEF;
     if (cpu->el == 0 && !(cpu->sctlr[1] & SCTLR_MSCEN))
         return STEP_UNDEF;
+    tag = set && memmove_form;                  /* SETG* */
+    memmove_form &= !set;
+    cpu->tag_unchecked = tag;
 
     n = cpu->x[rn];
     if (stage == 0) {
+        if (tag && !granule_aligned(cpu, cpu->x[rd], n))
+            return STEP_FAULT;
         if (n > limit)
-            n = limit;
+            n = tag ? limit & ~15ull : limit;
         clear_flags(cpu);
         if (memmove_form) {
             uint64_t dd = cpu->x[rd] & ones(56), ss = cpu->x[rs] & ones(56);
@@ -89,7 +108,7 @@ enum step_result exec_mops(struct cpu *cpu, uint32_t insn)
         return STEP_OK;
     }
     if (cpu->c) {                               /* state from an option B core */
-        uint32_t iss = (uint32_t)set << 24 | (set ? op2 & 3 : op2) << 19 | 1u << 17 |
+        uint32_t iss = (uint32_t)set << 24 | (uint32_t)tag << 23 | (set ? op2 & 3 : op2) << 19 | 1u << 17 |
                        (uint32_t)(stage == 2) << 18 | 1u << 16 | rd << 10 | rs << 5 | rn;
 
         return trap(cpu, EC_MOPS, iss);
@@ -98,14 +117,19 @@ enum step_result exec_mops(struct cpu *cpu, uint32_t insn)
         uint8_t fill[16];
 
         d = cpu->x[rd] + n;
+        if (tag && !granule_aligned(cpu, d, n))
+            return STEP_FAULT;
         chunk = within_page(d, -n);
         for (unsigned i = 0; i < 16; i++)
             fill[i] = (uint8_t)reg_zr(cpu, rs);
         for (uint64_t i = 0; i < chunk; ) {
             unsigned step = !((d + i) & 15) && chunk - i >= 16 ? 16 : 1;
 
-            if (!mem_store(cpu, d + i, step, fill, widx))
+            if ((tag && !mte_store_tags(cpu, d + i, 16, cpu->x[rd] >> 56 & 15, false, widx)) ||
+                !mem_store(cpu, d + i, step, fill, widx)) {
+                cpu->x[rn] = n + i;
                 return STEP_FAULT;
+            }
             i += step;
         }
         cpu->x[rn] = n + chunk;
@@ -113,16 +137,18 @@ enum step_result exec_mops(struct cpu *cpu, uint32_t insn)
         d = cpu->x[rd] + n;
         s = cpu->x[rs] + n;
         chunk = within_page(s, within_page(d, -n));
-        if (!copy_bytes(cpu, d, s, chunk, false, ridx, widx))
+        done = copy_bytes(cpu, d, s, chunk, false, ridx, widx);
+        cpu->x[rn] = n + done;
+        if (done < chunk)
             return STEP_FAULT;
-        cpu->x[rn] = n + chunk;
     } else {                                    /* backward */
         d = cpu->x[rd] + n;
         s = cpu->x[rs] + n;
         chunk = before_page(s, before_page(d, n));
-        if (!copy_bytes(cpu, d - chunk, s - chunk, chunk, true, ridx, widx))
+        done = copy_bytes(cpu, d - chunk, s - chunk, chunk, true, ridx, widx);
+        cpu->x[rn] = n - done;
+        if (done < chunk)
             return STEP_FAULT;
-        cpu->x[rn] = n - chunk;
     }
     if (!cpu->x[rn]) {
         cpu->pc += 4;

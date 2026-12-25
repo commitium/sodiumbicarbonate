@@ -10,7 +10,7 @@ python3 "$here/gen_isa.py" "$src/a64_table.inc" "$src/a64_table.c" "$tmp/t.S" --
 aarch64-linux-gnu-gcc -nostdlib -static -no-pie -Wl,--build-id=none,--no-warn-rwx-segments \
     -I"$here/../asm" -Wa,-I"$here/../asm" -T "$here/../asm/link.ld" -o "$tmp/t.elf" "$tmp/t.S"
 "$emu" -v "$tmp/t.elf" > "$tmp/a" 2> "$tmp/err" </dev/null || { echo "g6emu failed: $?"; tail -3 "$tmp/err"; }
-timeout 120 qemu-system-aarch64 -M virt -cpu max,pauth-qarma3=on -nographic -semihosting -kernel "$tmp/t.elf" \
+timeout 120 qemu-system-aarch64 -M virt,mte=on -cpu max,pauth-qarma3=on -nographic -semihosting -kernel "$tmp/t.elf" \
     </dev/null 2>&1 | tr -d '\r' > "$tmp/b"
 case " $* " in
 *" --only "*) diff "$tmp/a" "$tmp/b" && echo same; exit;;

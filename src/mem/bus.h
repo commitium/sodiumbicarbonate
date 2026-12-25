@@ -19,6 +19,7 @@ struct device {
 
 struct bus {
     uint8_t *ram;
+    uint8_t *tags;          /* MTE allocation tags, one byte for 16 bytes of RAM */
     uint64_t ram_base, ram_size;
     struct device devices[BUS_MAX_DEVICES];
     unsigned ndevices;

@@ -29,7 +29,7 @@ union vreg {
 /* Fault status codes, without the level where there is one. */
 enum {
     FSC_ADDR_SIZE = 0x00, FSC_TRANSLATION = 0x04, FSC_ACCESS = 0x08, FSC_PERMISSION = 0x0c,
-    FSC_EXTERNAL = 0x10, FSC_EXTERNAL_WALK = 0x14, FSC_ALIGNMENT = 0x21,
+    FSC_EXTERNAL = 0x10, FSC_TAG = 0x11, FSC_EXTERNAL_WALK = 0x14, FSC_ALIGNMENT = 0x21,
 };
 
 struct mem_fault {
@@ -53,6 +53,7 @@ struct trap {
 #define TLB_BITS 9
 #define TLB_SIZE (1u << TLB_BITS)
 #define TLB_INVALID 1ull    /* never equals a page-aligned address */
+#define TLB_CHECKED 2ull    /* tag checks may be needed: keeps the entry off the fast path */
 
 struct tlb_entry {
     uint64_t tag_r, tag_w, tag_x;
@@ -62,6 +63,7 @@ struct tlb_entry {
     bool global;
     bool large;             /* came from a block mapping */
     bool guarded;           /* BTI applies to code in this page */
+    bool tagged;            /* the memory has allocation tags */
 };
 
 struct pauth_key {
@@ -103,7 +105,7 @@ struct cpu {
     unsigned el;
     bool spsel;
     unsigned daif;          /* D = 8, A = 4, I = 2, F = 1 */
-    bool pan, uao, dit, ssbs, ss, il;
+    bool pan, uao, dit, ssbs, ss, il, tco;
     unsigned btype;         /* how the last instruction branched here, for BTI */
     enum mmu_idx idx;       /* derived: context for normal data accesses */
 
@@ -117,6 +119,9 @@ struct cpu {
     uint64_t cntkctl, cnthctl, cntvoff, cntps_ctl, cntps_cval;
     uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval, cnthp_ctl, cnthp_cval;
     uint64_t midr, mpidr;
+
+    uint64_t gcr, rgsr, tfsr[4];        /* MTE; tfsr[0] is TFSRE0_EL1 */
+    bool tag_unchecked;     /* accesses of the current instruction are not tag checked */
 
     struct pauth_key pauth_keys[5];     /* by enum pauth_kind */
 
