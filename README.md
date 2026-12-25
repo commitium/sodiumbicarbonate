@@ -5,10 +5,13 @@ Tensor G6 (Pixel 11). See [plan.md](plan.md) for the milestones.
 
 **Status: M7 done, M8 open.** It boots the Pixel 11's own kernel
 (Android 17, Linux 6.18), with Google's device tree for the chip, to a shell on
-all seven cores. That is the kernel only, not Android: no UFS storage, display, GPU,
-TPU or any other Pixel hardware beyond the cores, interrupt controller, timers
-and serial port is modelled. There can be a virtio disk, which the phone does not
-have, but for which Google publishes drivers.
+all seven cores. It also boots all of Android 17, but as AOSP's virtual phone
+(Cuttlefish), with that one's kernel, not yet with the Pixel's.
+
+No UFS storage, display controller, GPU, TPU or any other Pixel hardware beyond the
+cores, interrupt controller, timers and serial port is modelled. Instead there are
+virtio devices, which the phone does not have: a disk, a display without
+acceleration, a touchscreen, a keyboard, and serial ports.
 
 All A64 integer, atomic, floating-point and Advanced SIMD instructions up to the
 Armv8.8/9.3 baseline are implemented, plus pointer authentication (QARMA3), BTI,
@@ -62,6 +65,24 @@ the guest keeps more than one busy. Without it, cores take turns in a fixed orde
 `-b FILE` adds a disk, `/dev/vda`. The Pixel's kernel needs `virtio_*.ko` from
 `images/pixel` for it; `tests/linux.sh` shows how to add files to the ramdisk and
 load them. The guest writes to the file itself.
+
+`-g 720x1280` adds a display, a touchscreen and a keyboard. `-w 5900` shows them to a
+VNC viewer on the same computer, at `127.0.0.1:5900`: the left mouse button touches,
+Escape is Back, Home is Home, and End is the power button. `-p FILE` keeps a copy of
+the screen in a file.
+
+### Android
+
+This downloads 1.3 GB from Android's public build server, and needs `android-tools`,
+`lz4` and `unzip`:
+
+    tools/get-android.sh images/android
+    cd images/android
+    ../../build/g6emu -j -m 4096 -k Image -i ramdisk.img -b disk.img -g 720x1280 -w 5900 \
+        -l log.txt -c "console=ttyAMA0 $(cat cmdline)"
+
+The first start took about 20 minutes on a 12-thread PC. Android's own log goes to
+`log.txt`. There is no network, sound, telephone or GPU; the cores do all the drawing.
 
 Ctrl-A x quits. Run `cmake -B build` again afterwards to add the boot tests.
 `build/g6emu` without arguments lists the options.

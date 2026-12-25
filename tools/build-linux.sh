@@ -14,6 +14,8 @@ mirror=https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x
 curl -fsSL "$mirror/sha256sums.asc" | grep " linux-$KVER.tar.xz\$" | sha256sum -c -
 [ -d "linux-$KVER" ] || tar xf "linux-$KVER.tar.xz"
 cd "linux-$KVER"
+# Room for all serial ports of Android's virtual phone; its own kernel has that too.
+sed -i -E 's/^(#define (MAX_NR_HVC_CONSOLES|HVC_ALLOC_TTY_ADAPTERS)).*/\1 32/' drivers/tty/hvc/hvc_console.h
 export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
 make -s allnoconfig
 scripts/kconfig/merge_config.sh -m .config "$here/linux.config" >/dev/null

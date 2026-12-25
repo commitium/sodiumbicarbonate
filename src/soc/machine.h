@@ -4,10 +4,14 @@
 
 #include "cpu/cpu.h"
 #include "mem/bus.h"
+#include "soc/console.h"
 #include "soc/disk.h"
+#include "soc/display.h"
 #include "soc/gic.h"
+#include "soc/input.h"
 #include "soc/tensor_g6.h"
 #include "soc/uart.h"
+#include "soc/vnc.h"
 
 /* The Armv8.6+ generic timer runs at 1 GHz: here, one tick per instruction. */
 #define CNTFRQ 1000000000ull
@@ -15,12 +19,28 @@
 /* How firmware calls are made; see psci.c. */
 enum psci_conduit { PSCI_NONE, PSCI_HVC, PSCI_SMC };
 
+/* Devices that phones do not have. */
+struct extras {
+    const char *disk;           /* a disk image, or NULL */
+    const char *log;            /* serial ports for Android, and where to write its log, or NULL */
+    unsigned width, height;     /* of the display; 0 for none */
+    unsigned vnc_port;          /* where to show it; 0 for nowhere */
+    const char *picture;        /* a file for a copy of the screen, or NULL */
+};
+
 struct machine {
     const struct board *board;
     struct bus bus;
     struct gic gic;
     struct uart uart;
+    struct extras extras;
+    struct pci pci;
     struct disk disk;
+    struct console console;
+    struct display display;
+    struct input touch, keyboard;
+    struct vnc vnc;
+    uint64_t picture_changes, picture_time;     /* when it was last written */
     struct cpu *cpus;
     unsigned ncpus;
     uint64_t time;          /* counter value */
@@ -73,11 +93,10 @@ static inline void machine_wake(struct cpu *cpu)
 }
 
 /*
- * start_el also decides which exception levels exist: 1, 2 or 3. disk is a file
- * name or NULL.
+ * start_el also decides which exception levels exist: 1, 2 or 3. extras may be NULL.
  */
 bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
-                  uint64_t ram_size, unsigned start_el, const char *disk);
+                  uint64_t ram_size, unsigned start_el, const struct extras *extras);
 void machine_free(struct machine *m);
 /*
  * Run until exit, a fatal error or the per-core instruction limit (0: none). The cores

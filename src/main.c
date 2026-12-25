@@ -23,6 +23,10 @@ static void usage(const char *argv0)
             "  -k FILE  boot an arm64 Linux kernel Image\n"
             "  -i FILE  initial ramdisk\n"
             "  -b FILE  disk image; the guest can write to it\n"
+            "  -g WxH   display of that size, touchscreen and keyboard\n"
+            "  -w PORT  show the display to a VNC viewer at 127.0.0.1:PORT\n"
+            "  -p FILE  keep a copy of the screen in a file, as PPM\n"
+            "  -l FILE  serial ports for Android's virtual phone; its log goes to the file\n"
             "  -d FILE  be a Pixel 11, with this Tensor G6 device tree (malibu-b0.dtb)\n"
             "  -c TEXT  kernel command line \n"
             "  -s N     number of cores, 1 to %d\n"
@@ -104,7 +108,8 @@ static bool setup_linux(struct machine *m, const char *kernel, const char *initr
 int main(int argc, char **argv)
 {
     uint64_t limit = 0, raw_addr = 0, entry, ram = 0;
-    const char *kernel = NULL, *initrd = NULL, *cmdline = NULL, *dtb = NULL, *disk = NULL;
+    const char *kernel = NULL, *initrd = NULL, *cmdline = NULL, *dtb = NULL;
+    struct extras extras = { 0 };
     const struct board *board = &board_virt;
     unsigned cores = G6_NCORES, start_el = 1, max_vl = 16;
     bool regs = false, verbose = false, threads = false;
@@ -112,11 +117,21 @@ int main(int argc, char **argv)
     enum step_result res;
     int opt, status;
 
-    while ((opt = getopt(argc, argv, "k:i:b:d:c:s:m:e:a:n:V:jrv")) != -1) {
+    while ((opt = getopt(argc, argv, "k:i:b:d:c:s:m:e:a:n:V:l:g:w:p:jrv")) != -1) {
         switch (opt) {
         case 'k': kernel = optarg; break;
         case 'i': initrd = optarg; break;
-        case 'b': disk = optarg; break;
+        case 'b': extras.disk = optarg; break;
+        case 'l': extras.log = optarg; break;
+        case 'p': extras.picture = optarg; break;
+        case 'w': extras.vnc_port = (unsigned)strtoul(optarg, NULL, 0); break;
+        case 'g':
+            if (sscanf(optarg, "%ux%u", &extras.width, &extras.height) != 2 || !extras.width || !extras.height ||
+                extras.width > DISPLAY_MAX || extras.height > DISPLAY_MAX) {
+                usage(argv[0]);
+                return EXIT_USAGE;
+            }
+            break;
         case 'd': dtb = optarg; board = &board_pixel; break;
         case 'c': cmdline = optarg; break;
         case 's': cores = (unsigned)strtoul(optarg, NULL, 0); break;
@@ -136,12 +151,13 @@ int main(int argc, char **argv)
     if (!raw_addr)
         raw_addr = board->ram_base + 0x200000;
     if (optind + (kernel ? 0 : 1) != argc || (dtb && !kernel) || cores < 1 || cores > G6_NCORES ||
-        start_el < 1 || start_el > 3 || ram < 16 << 20 ||
+        start_el < 1 || start_el > 3 || ((extras.vnc_port || extras.picture) && !extras.width) ||
+        extras.vnc_port > 65535 || ram < 16 << 20 ||
         max_vl < 16 || max_vl > MAX_VL) {
         usage(argv[0]);
         return EXIT_USAGE;
     }
-    if (!machine_init(&m, board, cores, ram, start_el, disk)) {
+    if (!machine_init(&m, board, cores, ram, start_el, &extras)) {
         fprintf(stderr, "cannot set up the machine\n");
         return 1;
     }

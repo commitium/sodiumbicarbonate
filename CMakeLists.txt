@@ -13,7 +13,12 @@ add_library(g6core STATIC
   src/mem/bus.c
   src/mem/mmu.c
   src/soc/uart.c
+  src/soc/console.c
   src/soc/disk.c
+  src/soc/display.c
+  src/soc/input.c
+  src/soc/virtio.c
+  src/soc/vnc.c
   src/soc/gic.c
   src/soc/gicv.c
   src/soc/psci.c

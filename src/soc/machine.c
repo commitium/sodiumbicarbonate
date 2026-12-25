@@ -8,6 +8,7 @@
 
 #define QUANTUM 1000            /* instructions per core per turn */
 #define TICK_INTERVAL 1000000   /* between looks at the host terminal */
+#define PICTURE_INTERVAL 1000000000
 #define ESCAPE 0x01             /* Ctrl-A, then x to quit */
 
 /* Hardware that is there but not modelled: reads as zero, ignores writes. */
@@ -33,12 +34,16 @@ static bool stub_write(void *opaque, uint64_t offset, unsigned size, uint64_t va
 }
 
 bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
-                  uint64_t ram_size, unsigned start_el, const char *disk)
+                  uint64_t ram_size, unsigned start_el, const struct extras *extras)
 {
+    static const struct extras none;
     struct device devices[6];
     pthread_mutexattr_t recursive;
 
-    *m = (struct machine){ .board = board, .ncpus = ncpus, .start_el = start_el };
+    *m = (struct machine){ .board = board, .ncpus = ncpus, .start_el = start_el,
+                           .extras = extras ? *extras : none };
+    extras = &m->extras;
+    m->disk.file = m->vnc.listener = m->vnc.viewer = -1;
     m->cpus = calloc(ncpus, sizeof(*m->cpus));
     if (!m->cpus || !bus_init(&m->bus, board->ram_base, ram_size))
         return false;
@@ -52,13 +57,23 @@ bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
     }
     gic_init(&m->gic, m, board->nirqs);
     uart_init(&m->uart, board->uart_kind, stdout, &m->gic, board->uart_irq);
-    if (!disk_init(&m->disk, disk, &m->bus, &m->gic, board->disk_irq))
+    pci_init(&m->pci, &m->bus, &m->gic, board->pci_irq);
+    if ((extras->disk && !disk_init(&m->disk, &m->pci, extras->disk)) ||
+        (extras->log && !console_init(&m->console, &m->pci, extras->log)))
         return false;
+    if (extras->width) {
+        if (!display_init(&m->display, &m->pci, extras->width, extras->height))
+            return false;
+        input_init(&m->touch, &m->pci, true, extras->width, extras->height);
+        input_init(&m->keyboard, &m->pci, false, 0, 0);
+        if (extras->vnc_port && !vnc_init(&m->vnc, extras->vnc_port, &m->display, &m->touch, &m->keyboard))
+            return false;
+    }
     devices[0] = gic_dist_device(&m->gic, board->gicd);
     devices[1] = gic_redist_device(&m->gic, board->gicr, ncpus);
     devices[2] = uart_device(&m->uart, board->uart);
-    devices[3] = disk_config_device(&m->disk, board->disk);
-    devices[4] = disk_window_device(&m->disk, board->disk);
+    devices[3] = pci_config_device(&m->pci, board->pci);
+    devices[4] = pci_window_device(&m->pci, board->pci);
     /* Last, so that it only gets what nothing else claims. */
     devices[5] = (struct device){
         .name = "stub", .base = board->stub_base, .size = board->stub_size, .opaque = m,
@@ -72,8 +87,26 @@ bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
     return true;
 }
 
+static void save_picture(struct machine *m)
+{
+    char name[4096];
+
+    if (!m->extras.picture || !m->display.screen || m->picture_changes == m->display.changes)
+        return;
+    m->picture_changes = m->display.changes;
+    m->picture_time = m->time;
+    /* Whoever looks at it never sees half of one. */
+    snprintf(name, sizeof(name), "%s.new", m->extras.picture);
+    if (!display_save(&m->display, name) || rename(name, m->extras.picture))
+        m->extras.picture = NULL;
+}
+
 void machine_free(struct machine *m)
 {
+    save_picture(m);
+    vnc_free(&m->vnc);
+    display_free(&m->display);
+    console_free(&m->console);
     disk_free(&m->disk);
     bus_free(&m->bus);
     free(m->cpus);
@@ -130,15 +163,16 @@ static uint64_t deadline_of(const struct cpu *c)
 static bool poll_input(struct machine *m, int timeout_ms)
 {
     static bool escaped;
-    struct pollfd p = { .fd = STDIN_FILENO, .events = POLLIN };
+    struct pollfd p[2] = { { .fd = m->input ? STDIN_FILENO : -1, .events = POLLIN },
+                           { .fd = vnc_socket(&m->vnc), .events = POLLIN } };
     uint8_t buf[256], out[256];
     unsigned n = 0;
     ssize_t len;
 
     if (m->uart.rx_count > sizeof(m->uart.rx) - sizeof(buf))
-        return true;
-    if (poll(&p, 1, timeout_ms) <= 0)
-        return true;
+        p[0].fd = -1;
+    if (poll(p, 2, timeout_ms) <= 0 || !p[0].revents)
+        return m->input;
     len = read(STDIN_FILENO, buf, sizeof(buf));
     if (len <= 0)
         return false;
@@ -186,11 +220,11 @@ static bool idle(struct machine *m)
     fflush(stdout);
     if (m->uart.rx_count > m->uart.rx_fifo && deadline > m->next_tick)
         deadline = m->next_tick;        /* there is input to hand over */
-    if (deadline == UINT64_MAX && !m->input) {
+    if (deadline == UINT64_MAX && !m->input && m->vnc.listener < 0) {
         fprintf(stderr, "g6emu: every core is waiting and nothing can wake them\n");
         return false;
     }
-    if (m->interactive || deadline == UINT64_MAX) {
+    if (m->interactive || m->vnc.viewer >= 0 || deadline == UINT64_MAX) {
         /* Idle in real time, but keep listening for input. */
         uint64_t ns = deadline == UINT64_MAX ? 100000000 : deadline - m->time, slept;
         struct timespec before, after;
@@ -199,7 +233,7 @@ static bool idle(struct machine *m)
             ns = 100000000;
         clock_gettime(CLOCK_MONOTONIC, &before);
         if (ns >= 1000000)
-            m->input = m->input && poll_input(m, (int)(ns / 1000000));
+            m->input = poll_input(m, (int)(ns / 1000000));
         else
             nanosleep(&(struct timespec){ 0, (long)ns }, NULL);
         clock_gettime(CLOCK_MONOTONIC, &after);
@@ -215,7 +249,10 @@ static bool idle(struct machine *m)
 /* Look at the host's terminal from time to time. */
 static void tick(struct machine *m)
 {
-    m->input = m->input && poll_input(m, 0);
+    m->input = poll_input(m, 0);
+    vnc_poll(&m->vnc);
+    if (machine_time(m) - m->picture_time > PICTURE_INTERVAL)
+        save_picture(m);
     uart_tick(&m->uart);
     __atomic_store_n(&m->next_tick, machine_time(m) + TICK_INTERVAL, __ATOMIC_RELAXED);
 }

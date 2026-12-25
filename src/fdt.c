@@ -83,7 +83,7 @@ static void prop_string(struct builder *b, const char *name, const char *value)
 
 static void prop_cells(struct builder *b, const char *name, const uint32_t *cells, size_t n)
 {
-    uint32_t be[32];
+    uint32_t be[PCI_SLOTS * 11];
 
     for (size_t i = 0; i < n; i++)
         be[i] = htobe32(cells[i]);
@@ -120,33 +120,40 @@ static void cpus(struct builder *b, const struct machine *m)
     end(b);
 }
 
-/* The PCI bus with the disk. The GIC's node decides how to write addresses and interrupts there. */
-static void disk(struct builder *b, const struct machine *m, unsigned gic_address_cells,
-                 unsigned gic_interrupt_cells)
+/* The bus of the virtio devices. The GIC's node decides how to write addresses and interrupts there. */
+static void pci(struct builder *b, const struct machine *m, unsigned gic_address_cells,
+                unsigned gic_interrupt_cells)
 {
-    uint64_t base = m->board->disk, window = base + DISK_CONFIG_SIZE;
-    uint32_t map[16] = { 0, 0, 0, 1, PHANDLE_GIC };     /* INTA of every device */
-    unsigned n = 5 + gic_address_cells;
+    uint64_t base = m->board->pci, window = base + PCI_CONFIG_SIZE;
+    uint32_t map[PCI_SLOTS * 11] = { 0 };
+    unsigned n = 0;
     char name[32];
 
-    if (m->disk.file < 0)
+    if (!m->pci.ndevices)
         return;
-    map[n] = SPI;
-    map[n + 1] = m->board->disk_irq - 32;
-    map[n + 2] = LEVEL_HIGH;
+    for (unsigned slot = 0; slot < m->pci.ndevices; slot++) {
+        map[n] = slot << 11;
+        map[n + 3] = 1;                 /* INTA */
+        map[n + 4] = PHANDLE_GIC;
+        n += 5 + gic_address_cells;
+        map[n] = SPI;
+        map[n + 1] = m->board->pci_irq - 32 + slot;
+        map[n + 2] = LEVEL_HIGH;
+        n += gic_interrupt_cells;
+    }
     snprintf(name, sizeof(name), "pcie@%llx", (unsigned long long)base);
     begin(b, name);
     prop_string(b, "compatible", "pci-host-ecam-generic");
     prop_string(b, "device_type", "pci");
-    CELLS(b, "reg", HI(base), LO(base), 0, DISK_CONFIG_SIZE);
+    CELLS(b, "reg", HI(base), LO(base), 0, PCI_CONFIG_SIZE);
     CELLS(b, "bus-range", 0, 0);
     CELLS(b, "linux,pci-domain", 9);
     CELLS(b, "#address-cells", 3);
     CELLS(b, "#size-cells", 2);
-    CELLS(b, "ranges", 0x02000000, 0, LO(window), HI(window), LO(window), 0, DISK_WINDOW_SIZE);
+    CELLS(b, "ranges", 0x02000000, 0, LO(window), HI(window), LO(window), 0, PCI_WINDOW_SIZE);
     CELLS(b, "#interrupt-cells", 1);
-    CELLS(b, "interrupt-map-mask", 0, 0, 0, 7);
-    prop_cells(b, "interrupt-map", map, n + gic_interrupt_cells);
+    CELLS(b, "interrupt-map-mask", 0xf800, 0, 0, 7);
+    prop_cells(b, "interrupt-map", map, n);
     prop(b, "dma-coherent", NULL, 0);
     end(b);
 }
@@ -262,7 +269,7 @@ size_t fdt_build(const struct machine *m, uint8_t *buf, size_t size, const char 
     prop(&b, "clock-names", clock_names, sizeof(clock_names));
     end(&b);
 
-    disk(&b, m, 0, 3);
+    pci(&b, m, 0, 3);
 
     end(&b);
     put32(&b, END);
@@ -365,7 +372,7 @@ size_t fdt_patch(const struct machine *m, const uint8_t *in, size_t len, uint8_t
             }
         } else if (token == END_NODE) {
             if (depth == 1)
-                disk(&b, m, 2, 4);
+                pci(&b, m, 2, 4);
             end(&b);
             w = ELSEWHERE;
             depth--;
