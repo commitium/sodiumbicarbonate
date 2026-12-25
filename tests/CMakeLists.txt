@@ -151,6 +151,13 @@ if(EXISTS ${G6_LINUX_DIR}/Image)
              $<TARGET_FILE:g6emu> ${G6_LINUX_DIR})
     add_test(NAME devices_threads COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/devices.py
              $<TARGET_FILE:g6emu> ${G6_LINUX_DIR} -j)
+    find_program(PASST passt)
+    if(PASST)
+      add_test(NAME network COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/network.py
+               $<TARGET_FILE:g6emu> ${G6_LINUX_DIR})
+      add_test(NAME network_threads COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/network.py
+               $<TARGET_FILE:g6emu> ${G6_LINUX_DIR} -j)
+    endif()
   endif()
 else()
   message(STATUS "No Linux image in ${G6_LINUX_DIR}: the boot test is left out")

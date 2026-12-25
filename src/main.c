@@ -26,6 +26,7 @@ static void usage(const char *argv0)
             "  -g WxH   display of that size, touchscreen and keyboard\n"
             "  -w PORT  show the display to a VNC viewer at 127.0.0.1:PORT\n"
             "  -p FILE  keep a copy of the screen in a file, as PPM\n"
+            "  -N       network card, connected through passt, which must be installed\n"
             "  -l FILE  serial ports for Android's virtual phone; its log goes to the file\n"
             "  -d FILE  be a Pixel 11, with this Tensor G6 device tree (malibu-b0.dtb)\n"
             "  -c TEXT  kernel command line \n"
@@ -117,7 +118,7 @@ int main(int argc, char **argv)
     enum step_result res;
     int opt, status;
 
-    while ((opt = getopt(argc, argv, "k:i:b:d:c:s:m:e:a:n:V:l:g:w:p:jrv")) != -1) {
+    while ((opt = getopt(argc, argv, "k:i:b:d:c:s:m:e:a:n:V:l:g:w:p:Njrv")) != -1) {
         switch (opt) {
         case 'k': kernel = optarg; break;
         case 'i': initrd = optarg; break;
@@ -125,6 +126,7 @@ int main(int argc, char **argv)
         case 'l': extras.log = optarg; break;
         case 'p': extras.picture = optarg; break;
         case 'w': extras.vnc_port = (unsigned)strtoul(optarg, NULL, 0); break;
+        case 'N': extras.net = true; break;
         case 'g':
             if (sscanf(optarg, "%ux%u", &extras.width, &extras.height) != 2 || !extras.width || !extras.height ||
                 extras.width > DISPLAY_MAX || extras.height > DISPLAY_MAX) {

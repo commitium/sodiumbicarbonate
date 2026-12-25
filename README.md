@@ -75,6 +75,11 @@ VNC viewer on the same computer, at `127.0.0.1:5900`: the left mouse button touc
 Escape is Back, Home is Home, and End is the power button. `-p FILE` keeps a copy of
 the screen in a file.
 
+`-N` adds a network card. It needs [passt](https://passt.top) installed, which makes the
+guest's connections as an ordinary program. The guest reaches whatever this computer
+does, the local network included, but not services that only listen on `localhost`, and
+nothing can connect to the guest.
+
 ### Android
 
 This downloads 1.3 GB from Android's public build server, and needs `android-tools`,
@@ -82,11 +87,11 @@ This downloads 1.3 GB from Android's public build server, and needs `android-too
 
     tools/get-android.sh images/android
     cd images/android
-    ../../build/g6emu -j -m 4096 -k Image -i ramdisk.img -b disk.img -g 720x1280 -w 5900 \
+    ../../build/g6emu -j -m 4096 -k Image -i ramdisk.img -b disk.img -N -g 720x1280 -w 5900 \
         -l log.txt -c "console=ttyAMA0 $(cat cmdline)"
 
 The first start took about 12 minutes on a 12-thread PC. Android's own log goes to
-`log.txt`. There is no network, sound, telephone or GPU; the cores do all the drawing.
+`log.txt`. There is no sound, telephone or GPU; the cores do all the drawing.
 
 For the same on the Pixel 11's board, with its device tree and the protected
 hypervisor below Android, get `images/pixel` as above, and use these options instead

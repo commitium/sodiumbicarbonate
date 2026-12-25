@@ -43,7 +43,7 @@ bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
     *m = (struct machine){ .board = board, .ncpus = ncpus, .start_el = start_el,
                            .extras = extras ? *extras : none };
     extras = &m->extras;
-    m->disk.file = m->vnc.listener = m->vnc.viewer = -1;
+    m->disk.file = m->vnc.listener = m->vnc.viewer = m->net.socket = -1;
     m->cpus = calloc(ncpus, sizeof(*m->cpus));
     if (!m->cpus || !bus_init(&m->bus, board->ram_base, ram_size))
         return false;
@@ -60,6 +60,8 @@ bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
     pci_init(&m->pci, &m->bus, &m->gic, board->pci_irq);
     if ((extras->disk && !disk_init(&m->disk, &m->pci, extras->disk)) ||
         (extras->log && !console_init(&m->console, &m->pci, extras->log)))
+        return false;
+    if (extras->net && !net_init(&m->net, &m->pci))
         return false;
     if (extras->width) {
         if (!display_init(&m->display, &m->pci, extras->width, extras->height))
@@ -105,6 +107,7 @@ void machine_free(struct machine *m)
 {
     save_picture(m);
     vnc_free(&m->vnc);
+    net_free(&m->net);
     display_free(&m->display);
     console_free(&m->console);
     disk_free(&m->disk);
@@ -163,15 +166,16 @@ static uint64_t deadline_of(const struct cpu *c)
 static bool poll_input(struct machine *m, int timeout_ms)
 {
     static bool escaped;
-    struct pollfd p[2] = { { .fd = m->input ? STDIN_FILENO : -1, .events = POLLIN },
-                           { .fd = vnc_socket(&m->vnc), .events = POLLIN } };
+    struct pollfd p[3] = { { .fd = m->input ? STDIN_FILENO : -1, .events = POLLIN },
+                           { .fd = vnc_socket(&m->vnc), .events = POLLIN },
+                           { .fd = m->net.socket, .events = POLLIN } };
     uint8_t buf[256], out[256];
     unsigned n = 0;
     ssize_t len;
 
     if (m->uart.rx_count > sizeof(m->uart.rx) - sizeof(buf))
         p[0].fd = -1;
-    if (poll(p, 2, timeout_ms) <= 0 || !p[0].revents)
+    if (poll(p, 3, timeout_ms) <= 0 || !p[0].revents)
         return m->input;
     len = read(STDIN_FILENO, buf, sizeof(buf));
     if (len <= 0)
@@ -220,11 +224,11 @@ static bool idle(struct machine *m)
     fflush(stdout);
     if (m->uart.rx_count > m->uart.rx_fifo && deadline > m->next_tick)
         deadline = m->next_tick;        /* there is input to hand over */
-    if (deadline == UINT64_MAX && !m->input && m->vnc.listener < 0) {
+    if (deadline == UINT64_MAX && !m->input && m->vnc.listener < 0 && m->net.socket < 0) {
         fprintf(stderr, "g6emu: every core is waiting and nothing can wake them\n");
         return false;
     }
-    if (m->interactive || m->vnc.viewer >= 0 || deadline == UINT64_MAX) {
+    if (m->interactive || m->vnc.viewer >= 0 || net_active(&m->net) || deadline == UINT64_MAX) {
         /* Idle in real time, but keep listening for input. */
         uint64_t ns = deadline == UINT64_MAX ? 100000000 : deadline - m->time, slept;
         struct timespec before, after;
@@ -236,6 +240,7 @@ static bool idle(struct machine *m)
             m->input = poll_input(m, (int)(ns / 1000000));
         else
             nanosleep(&(struct timespec){ 0, (long)ns }, NULL);
+        net_poll(&m->net);
         clock_gettime(CLOCK_MONOTONIC, &after);
         slept = (uint64_t)(after.tv_sec - before.tv_sec) * 1000000000 +
                 (uint64_t)after.tv_nsec - (uint64_t)before.tv_nsec;
@@ -251,6 +256,7 @@ static void tick(struct machine *m)
 {
     m->input = poll_input(m, 0);
     vnc_poll(&m->vnc);
+    net_poll(&m->net);
     if (machine_time(m) - m->picture_time > PICTURE_INTERVAL)
         save_picture(m);
     uart_tick(&m->uart);

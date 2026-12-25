@@ -9,6 +9,7 @@
 #include "soc/display.h"
 #include "soc/gic.h"
 #include "soc/input.h"
+#include "soc/net.h"
 #include "soc/tensor_g6.h"
 #include "soc/uart.h"
 #include "soc/vnc.h"
@@ -25,6 +26,7 @@ struct extras {
     const char *log;            /* serial ports for Android, and where to write its log, or NULL */
     unsigned width, height;     /* of the display; 0 for none */
     unsigned vnc_port;          /* where to show it; 0 for nowhere */
+    bool net;                   /* a network card */
     const char *picture;        /* a file for a copy of the screen, or NULL */
 };
 
@@ -40,6 +42,7 @@ struct machine {
     struct display display;
     struct input touch, keyboard;
     struct vnc vnc;
+    struct net net;
     uint64_t picture_changes, picture_time;     /* when it was last written */
     struct cpu *cpus;
     unsigned ncpus;

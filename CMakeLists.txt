@@ -17,6 +17,7 @@ add_library(g6core STATIC
   src/soc/disk.c
   src/soc/display.c
   src/soc/input.c
+  src/soc/net.c
   src/soc/virtio.c
   src/soc/vnc.c
   src/soc/gic.c
