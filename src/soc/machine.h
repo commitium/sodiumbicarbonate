@@ -53,6 +53,7 @@ struct machine {
     bool interactive;       /* read the host terminal, sleep when idle */
     bool verbose;
     unsigned max_vl;            /* bytes in the longest SVE vector outside streaming mode */
+    bool interpret;             /* do not translate code */
     bool stop;
     int exit_code;
 

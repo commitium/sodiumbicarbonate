@@ -40,7 +40,7 @@ tests/diff/             lockstep comparison against QEMU
 - [x] **M5 Linux:** boot a generic arm64 kernel with our own device tree to a BusyBox shell.
 - [x] **M6 Armv9 extensions:** SVE2, SME2, pointer authentication, BTI, MTE.
 - [x] **M7 Pixel kernel:** map the real addresses, add drivers' minimum behaviour until the Pixel 11 kernel prints and reaches early userspace. (Done with the kernel and device tree that GrapheneOS publishes instead of the factory image: same Google sources, but GPL-licensed and without the image's terms against taking it apart. The serial console uses a generic driver.)
-- [ ] **M8 Further:** storage, display, Android userspace; GPU/TPU only if information appears. (So far: virtio disk, display, touchscreen, keyboard and serial ports instead of the phone's own hardware, with which all of Android 17 boots to its home screen as AOSP's virtual phone "Cuttlefish", on the `virt` board, and with Android's generic kernel and the Pixel 11's device tree on the `pixel` board. Open: the Pixel's own system image, UFS, network, speed.)
+- [ ] **M8 Further:** storage, display, Android userspace; GPU/TPU only if information appears. (So far: virtio disk, display, touchscreen, keyboard and serial ports instead of the phone's own hardware, with which all of Android 17 boots to its home screen as AOSP's virtual phone "Cuttlefish", on the `virt` board, and with Android's generic kernel and the Pixel 11's device tree on the `pixel` board. A virtio network card connects through passt, and guest code is translated to x86-64. Open: the Pixel's own system image, UFS.)
 
 M5 onward is weeks of work or more, and M7/M8 may stall on undocumented hardware. A full Android boot is not something I can promise.
 

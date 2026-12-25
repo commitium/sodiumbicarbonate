@@ -56,20 +56,28 @@ struct trap {
 
 #define TLB_BITS 9
 #define TLB_SIZE (1u << TLB_BITS)
-#define TLB_INVALID 1ull    /* never equals a page-aligned address */
-#define TLB_CHECKED 2ull    /* tag checks may be needed: keeps the entry off the fast path */
+/*
+ * Flags in tags, which make them different from any page's address. Not in the lowest
+ * bits, as translated code leaves those of a misaligned address in what it compares.
+ */
+#define TLB_INVALID 0x100ull
+#define TLB_CHECKED 0x200ull    /* tag checks may be needed */
+#define TLB_DEVICE 0x400ull     /* not RAM */
 
 struct tlb_entry {
     uint64_t tag_r, tag_w, tag_x;   /* the page as last addressed, with an ignored top byte */
-    uint64_t page;                  /* and without */
-    uint8_t *host;          /* NULL when the page is not RAM */
-    uint64_t pa;
-    bool normal;            /* unaligned accesses allowed */
-    bool global;
-    bool large;             /* came from a block mapping */
-    bool guarded;           /* BTI applies to code in this page */
-    bool tagged;            /* the memory has allocation tags */
+    uint64_t addend;                /* from an address in that page to the host's */
+    struct jit_page *code;          /* its translations, or NULL */
+    uint8_t *host;                  /* NULL when the page is not RAM */
+    uint64_t page;                  /* without the top byte */
+    uint64_t frame : 48;            /* physical page number */
+    bool guarded : 1;               /* BTI applies to code in this page */
+    bool normal : 1;                /* unaligned accesses allowed */
+    bool global : 1;
+    bool large : 1;                 /* came from a block mapping */
+    bool tagged : 1;                /* the memory has allocation tags */
 };
+_Static_assert(sizeof(struct tlb_entry) == 64, "jit.c relies on this");
 
 struct pauth_key {
     uint64_t lo, hi;
@@ -121,7 +129,15 @@ struct cpu {
     uint64_t fetch_va;
     const uint8_t *fetch_host;
     struct fast_op *fetch_ops;  /* the decoded instructions of the page */
-    bool fetch_guarded;
+    struct jit_page *fetch_code;    /* and their translations */
+    uint64_t fetch_flags;           /* bit 48: guarded, as in the TLB entry */
+
+    /* For translated code; see jit.c. */
+    int jit_left;                   /* instructions that may still run */
+    unsigned jit_lines;             /* the interrupt lines that have been dealt with */
+    unsigned landing_btype;         /* BTYPE after the last indirect branch, */
+    int landing_left;               /* and jit_left then */
+    bool jit_vectors;               /* vectors_ready(), and nothing checks alignment */
 
     bool waiting;               /* in WFI */
     bool powered_down;          /* by a PSCI suspend; resumes as follows */
@@ -188,6 +204,7 @@ struct cpu {
     unsigned index;
 
     /* From here on, other cores' threads take part, and a reset changes nothing. */
+    struct jit *jit;            /* NULL to interpret everything */
     unsigned lines;             /* pending interrupts: enum cpu_line */
     bool asleep;                /* its thread is not running guest code */
     pthread_cond_t wake;
@@ -202,6 +219,13 @@ void cpu_reset(struct cpu *cpu, struct machine *m, unsigned index, uint64_t pc, 
 enum step_result cpu_run(struct cpu *cpu, unsigned n, unsigned *executed);
 /* Execute one instruction without taking exceptions; used by the decode probe. */
 enum step_result cpu_decode_exec(struct cpu *cpu, uint32_t insn);
+
+/* Does BTI apply to the code being run? */
+static inline bool fetch_guarded(const struct cpu *cpu) { return cpu->fetch_flags >> 48 & 1; }
+/* Make the PC's page the fetch window. False if that faults. */
+bool cpu_fetch_page(struct cpu *cpu);
+/* Whether BTI lets an indirect branch of this type land on an instruction. */
+bool cpu_valid_landing(const struct cpu *cpu, uint32_t insn, unsigned btype);
 
 uint32_t cpu_pack_pstate(const struct cpu *cpu);
 static inline void cpu_set_line(struct cpu *cpu, enum cpu_line line, bool on)

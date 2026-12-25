@@ -60,6 +60,10 @@ This changes the serial console in the device tree to use a generic driver,
 because nothing models the firmware that controls clocks, power and pins. `-v`
 lists accesses to unknown hardware, which otherwise reads as zero.
 
+On x86-64 computers with AVX2, guest code is translated to the computer's own instructions
+([`src/cpu/jit.c`](src/cpu/jit.c)), which makes it about five times as fast. `-I` interprets everything
+instead. Both give the same results.
+
 With `-j`, each core has a host thread of its own, which is several times faster if
 the guest keeps more than one busy. Without it, cores take turns in a fixed order.
 

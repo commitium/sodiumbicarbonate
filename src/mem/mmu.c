@@ -416,7 +416,7 @@ static unsigned tag_check_mode(const struct cpu *cpu, enum mmu_idx idx)
 
 static uint8_t *tags_at(struct cpu *cpu, const struct tlb_entry *e, uint64_t va)
 {
-    return &cpu->bus->tags[(e->pa + (va & PAGE_MASK_4K) - cpu->bus->ram_base) / 16];
+    return &cpu->bus->tags[(((uint64_t)e->frame << 12) + (va & PAGE_MASK_4K) - cpu->bus->ram_base) / 16];
 }
 
 /* Compare the tag in va with those of the bytes it leads to, all in one page. */
@@ -461,7 +461,7 @@ static uint64_t canonical(const struct cpu *cpu, uint64_t va, enum mmu_idx idx)
 static void retag(uint64_t *tag, uint64_t page)
 {
     if (*tag != TLB_INVALID)
-        *tag = page | (*tag & TLB_CHECKED);
+        *tag = page | (*tag & (TLB_CHECKED | TLB_DEVICE));
 }
 
 static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
@@ -477,6 +477,7 @@ static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
         retag(&e->tag_r, addressed);
         retag(&e->tag_w, addressed);
         retag(&e->tag_x, addressed);
+        e->addend = (uintptr_t)e->host - addressed;
         return e;
     }
     if (!translate(cpu, va, acc, idx, &w))
@@ -500,8 +501,16 @@ static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
             e->tag_w |= TLB_CHECKED;
     }
     e->tagged = w.tagged;
-    e->pa = w.pa;
+    e->frame = w.pa >> 12;
     e->host = bus_ram_ptr(cpu->bus, w.pa, 4096);
+    e->addend = (uintptr_t)e->host - addressed;
+    e->code = NULL;
+    if (!e->host) {
+        if (e->tag_r != TLB_INVALID)
+            e->tag_r |= TLB_DEVICE;
+        if (e->tag_w != TLB_INVALID)
+            e->tag_w |= TLB_DEVICE;
+    }
     e->normal = w.normal;
     e->global = w.global;
     e->guarded = w.guarded;
@@ -628,7 +637,7 @@ bool mem_load_slow(struct cpu *cpu, uint64_t va, unsigned size, void *out, enum 
         unsigned n = size - i < 8 ? size : 8;
 
         machine_lock(cpu->m);
-        done = bus_read(cpu->bus, e->pa + off + i, n, &v);
+        done = bus_read(cpu->bus, ((uint64_t)e->frame << 12) + off + i, n, &v);
         machine_unlock(cpu->m);
         if (!done)
             return bus_failed(cpu, va, ACC_READ);
@@ -677,7 +686,7 @@ bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
 
         memcpy(&v, (const uint8_t *)in + i, n);
         machine_lock(cpu->m);
-        done = bus_write(cpu->bus, e->pa + off + i, n, v);
+        done = bus_write(cpu->bus, ((uint64_t)e->frame << 12) + off + i, n, v);
         machine_unlock(cpu->m);
         if (!done)
             return bus_failed(cpu, va, ACC_WRITE);

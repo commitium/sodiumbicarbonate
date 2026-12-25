@@ -114,7 +114,7 @@ static inline uint8_t *ram(struct cpu *cpu, uint64_t va, unsigned size, unsigned
     struct tlb_entry *e = &cpu->tlb[cpu->idx][(va >> 12) & (TLB_SIZE - 1)];
     unsigned off = va & PAGE_MASK_4K;
 
-    if (UNLIKELY((write ? e->tag_w : e->tag_r) != (va & ~PAGE_MASK_4K) || !e->host ||
+    if (UNLIKELY((write ? e->tag_w : e->tag_r) != (va & ~PAGE_MASK_4K) ||
                  (va & (align - 1)) || off + size > 4096))
         return NULL;
     return e->host + off;

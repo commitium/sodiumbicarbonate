@@ -37,6 +37,7 @@ static void usage(const char *argv0)
             "  -n N     stop after N ticks\n"
             "  -V BITS  longest SVE vectors, 128 to 512 (these cores have 128)\n"
             "  -j       a host thread for each core: faster, but no two runs are the same\n"
+            "  -I       interpret all code instead of translating it\n"
             "  -r       print registers on exit\n"
             "  -v       report undefined instructions and unmapped accesses\n"
             "In a terminal, Ctrl-A x quits.\n", argv0, argv0, G6_NCORES);
@@ -113,12 +114,12 @@ int main(int argc, char **argv)
     struct extras extras = { 0 };
     const struct board *board = &board_virt;
     unsigned cores = G6_NCORES, start_el = 1, max_vl = 16;
-    bool regs = false, verbose = false, threads = false;
+    bool regs = false, verbose = false, threads = false, interpret = false;
     static struct machine m;
     enum step_result res;
     int opt, status;
 
-    while ((opt = getopt(argc, argv, "k:i:b:d:c:s:m:e:a:n:V:l:g:w:p:Njrv")) != -1) {
+    while ((opt = getopt(argc, argv, "k:i:b:d:c:s:m:e:a:n:V:l:g:w:p:NIjrv")) != -1) {
         switch (opt) {
         case 'k': kernel = optarg; break;
         case 'i': initrd = optarg; break;
@@ -126,6 +127,7 @@ int main(int argc, char **argv)
         case 'l': extras.log = optarg; break;
         case 'p': extras.picture = optarg; break;
         case 'w': extras.vnc_port = (unsigned)strtoul(optarg, NULL, 0); break;
+        case 'I': interpret = true; break;
         case 'N': extras.net = true; break;
         case 'g':
             if (sscanf(optarg, "%ux%u", &extras.width, &extras.height) != 2 || !extras.width || !extras.height ||
@@ -165,6 +167,7 @@ int main(int argc, char **argv)
     }
     m.verbose = verbose;
     m.max_vl = max_vl;
+    m.interpret = interpret;
     m.threaded = threads;
     m.semihosting = !kernel;
     if (kernel ? !setup_linux(&m, kernel, initrd, dtb, cmdline, &entry)

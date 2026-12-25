@@ -1,5 +1,7 @@
 #include "soc/machine.h"
 
+#include "cpu/jit.h"
+
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -272,13 +274,15 @@ static enum step_result run_in_turns(struct machine *m)
         for (unsigned i = 0; i < m->ncpus; i++) {
             struct cpu *c = &m->cpus[i];
             enum step_result res;
-            unsigned n;
+            unsigned n = QUANTUM;
 
             if (!must_run(c))
                 continue;
             resume(c);
             busy = true;
-            res = cpu_run(c, QUANTUM, &n);
+            if (m->limit && m->limit - m->time < n)
+                n = (unsigned)(m->limit - m->time);
+            res = cpu_run(c, n, &n);
             if (res != STEP_OK)
                 return res;
             if (n > longest)
@@ -408,7 +412,10 @@ static void *run_core(void *opaque)
 {
     struct cpu *c = opaque;
     struct machine *m = c->m;
+    struct jit *jit = m->interpret ? NULL : jit_new();
 
+    if (jit)
+        jit_add(jit, c);
     while (!__atomic_load_n(&m->stop, __ATOMIC_RELAXED)) {
         enum step_result res;
         unsigned n;
@@ -439,6 +446,7 @@ static void *run_core(void *opaque)
     }
     /* Whoever waits for this core's TLB must not do so for ever. */
     __atomic_store_n(&c->asleep, true, __ATOMIC_SEQ_CST);
+    jit_free(jit);
     return NULL;
 }
 
@@ -459,7 +467,18 @@ static enum step_result run_threads(struct machine *m)
 
 enum step_result machine_run(struct machine *m, uint64_t limit)
 {
+    enum step_result res;
+    struct jit *jit = NULL;
+
     m->limit = limit;
     m->input = true;
-    return m->threaded ? run_threads(m) : run_in_turns(m);
+    if (m->threaded)
+        return run_threads(m);
+    if (!m->interpret)
+        jit = jit_new();
+    for (unsigned i = 0; jit && i < m->ncpus; i++)
+        jit_add(jit, &m->cpus[i]);
+    res = run_in_turns(m);
+    jit_free(jit);
+    return res;
 }

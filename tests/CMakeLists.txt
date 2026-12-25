@@ -211,4 +211,7 @@ if(Python3_FOUND AND QEMU_SYSTEM)
       COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/run.sh $<TARGET_FILE:g6emu>
               ${QEMU_SYSTEM} ${CMAKE_CURRENT_BINARY_DIR}/random${seed}.elf)
   endforeach()
+  add_test(NAME translated COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/translated.py
+           $<TARGET_FILE:g6emu> random1.elf random2.elf random3.elf random4.elf random5.elf
+           WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 endif()

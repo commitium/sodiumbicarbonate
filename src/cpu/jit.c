@@ -1,0 +1,2142 @@
+/*
+ * The translator. Its unit is the block: instructions that run one after the other, up to
+ * a branch or the end of the page.
+ *
+ * - Guest registers live in struct cpu. Within a block, host registers hold those in use,
+ *   and changed ones are written back at its end and before anything outside is called.
+ * - Common instructions become host instructions. For others the block calls the
+ *   interpreter's handler, and those that may change how code runs (most system
+ *   instructions, exceptions) end the block and are left to the interpreter.
+ * - Each block first compares the instructions it was made from with those in memory. So
+ *   changes to code need no attention, and a page's translations hold wherever it is mapped.
+ * - It also looks at the interrupt lines and at how many instructions may still run.
+ * - A block ends with a jump to the next one if that is in the same page. Otherwise it finds
+ *   it through the TLB, whose entries lead to a table of the page's blocks.
+ * - cpu->pc is only right when something needs it: a block knows its offset in the page, and
+ *   cpu->fetch_va is the page.
+ *
+ * Each host thread has its own translations, so nothing here needs locks. When the
+ * memory for them is full, all are thrown away.
+ */
+#include "cpu/jit.h"
+
+#ifndef __x86_64__
+
+struct jit *jit_new(void) { return NULL; }
+void jit_free(struct jit *j) { (void)j; }
+void jit_add(struct jit *j, struct cpu *cpu) { (void)j; (void)cpu; }
+struct jit_page *jit_page(struct jit *j, const uint8_t *host) { (void)j; (void)host; return NULL; }
+unsigned jit_run(struct cpu *cpu) { (void)cpu; return JIT_STEP; }
+
+#else
+
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "cpu/fast.h"
+#include "cpu/internal.h"
+#include "cpu/simd.h"
+#include "mem/mmu.h"
+#include "soc/machine.h"
+
+#define CODE_SIZE (48u << 20)
+#define DATA_SIZE (16u << 20)       /* constants and struct fast_op, behind the code */
+#define BLOCK_ROOM (64u << 10)      /* more than one block can take */
+#define MAX_PAGES 8192
+#define HASH_SIZE 4096
+#define MAX_INSNS 64
+
+struct jit_page {
+    uint32_t block[1024];           /* addresses of translations; 0 for none yet */
+    const uint8_t *host;
+    struct fast_op *ops;            /* the interpreter's table */
+    struct jit_page *next;
+};
+
+/* A detour of a block, for what is rare. Emitted behind it. */
+struct detour {
+    uint8_t *jump[3];               /* the jumps to it: where their distances are */
+    unsigned jumps;
+    uint8_t *resume;
+    unsigned index;                 /* of the instruction in the block */
+    uint32_t op;
+    bool only_fail;                 /* the handler was called already, and failed */
+    int8_t before[16], after[16];   /* guest registers in the host's registers */
+    uint16_t dirty;
+};
+
+struct jit {
+    uint8_t *base, *p, *start;      /* p: where to write; start: behind the shared parts */
+    uint8_t *data;                  /* goes up from base + CODE_SIZE */
+    struct jit_page *pages, *hash[HASH_SIZE];
+    unsigned npages, generation;
+    struct cpu *cpus[G6_NCORES];
+    unsigned ncpus;
+    /* Shared parts. */
+    uint8_t *enter, *leave, *leave_step, *lookup, *lookup_indirect, *miss, *fault, *link, *stale, *undo;
+
+    /* The block being translated. */
+    const struct cpu *cpu;
+    struct jit_page *page;
+    unsigned offset;                /* of its first instruction in the page */
+    unsigned index;                 /* of the current one in the block */
+    int8_t guest[16];               /* which guest register a host register holds, or -1 */
+    int8_t where[34];               /* and the other way around */
+    uint16_t dirty, pinned;
+    unsigned used[16], clock;       /* to find the one not used for longest */
+    enum { NONE, AFTER_ADD, AFTER_SUB, AFTER_LOGIC } flags;     /* what the host's flags are */
+    bool sp_aligned;                /* known to be */
+    struct detour detours[MAX_INSNS * 2];
+    unsigned ndetours;
+};
+
+/* ---- Writing x86-64 instructions ---- */
+
+enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
+/*
+ * RBX is the struct cpu, R12 the TLB of the current translation context, R13 the page
+ * of code in host memory. RAX, RCX and RDX are for use within an instruction.
+ */
+#define POOL (1u << RBP | 1u << R14 | 1u << R15 | 1u << RSI | 1u << RDI | 1u << R8 | 1u << R9 | \
+              1u << R10 | 1u << R11)
+#define PRESERVED (1u << RBP | 1u << R14 | 1u << R15)   /* by C functions */
+
+/* Opcodes: the byte, and these. */
+enum { OF = 0x0f00, P66 = 0x10000, PF3 = 0x20000, BYTE = 0x40000 };
+enum {
+    ADD = 0x01, OR = 0x09, AND = 0x21, SUB = 0x29, XOR = 0x31, CMP = 0x39, TEST = 0x85, MOV = 0x89,
+    LOAD = 0x8b, LEA = 0x8d, MOVSXD = 0x63, IMUL = OF | 0xaf, MOVZXB = OF | 0xb6, MOVZXH = OF | 0xb7,
+    MOVSXB = OF | 0xbe, MOVSXH = OF | 0xbf, STOREB = BYTE | 0x88, STOREH = P66 | 0x89, LZCNT = PF3 | OF | 0xbd,
+};
+/* Conditions. */
+enum { CC_O, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A, CC_S, CC_NS, CC_P, CC_NP, CC_L, CC_GE, CC_LE, CC_G,
+       ALWAYS, NEVER };
+/* Shifts and other operations that are the reg field of an opcode. */
+enum { ROL, ROR, X2, X3, SHL, SHR, X6, SAR };
+
+#define CPU(field) ((int)offsetof(struct cpu, field))
+#define TLB(field) ((int)offsetof(struct tlb_entry, field))
+
+static void byte(struct jit *j, unsigned v) { *j->p++ = (uint8_t)v; }
+static void word(struct jit *j, uint32_t v) { memcpy(j->p, &v, 4); j->p += 4; }
+static void quad(struct jit *j, uint64_t v) { memcpy(j->p, &v, 8); j->p += 8; }
+
+static uint32_t address(const void *p) { return (uint32_t)(uintptr_t)p; }   /* all is below 2 GB */
+
+/* Prefixes, REX and the opcode. */
+static void opcode(struct jit *j, bool wide, int op, int reg, int index, int base, bool rm_is_reg)
+{
+    unsigned rex = (unsigned)wide << 3 | (reg >> 3 & 1) << 2 | (index >> 3 & 1) << 1 | (base >> 3 & 1);
+    int low = op & 0xffff;
+
+    if (low != MOV && low != LOAD && low != LEA && low != MOVSXD && low != 0x88 && low != 0xc7 && low != 0xc6 &&
+        (low < 0x0f40 || low > 0x0f4f) && (low < 0x0f90 || low > 0x0f9f) && low != MOVZXB && low != MOVZXH &&
+        low != MOVSXB && low != MOVSXH)
+        j->flags = NONE;
+    if (op & P66)
+        byte(j, 0x66);
+    if (op & PF3)
+        byte(j, 0xf3);
+    /* Without REX, 4 to 7 would be AH to BH. */
+    if (rex || ((op & BYTE) && reg >= 4) || (rm_is_reg && base >= 4 && (low == MOVZXB || low == MOVSXB || (op & BYTE))))
+        byte(j, 0x40 | rex);
+    if (op & OF)
+        byte(j, 0x0f);
+    byte(j, op & 0xff);
+}
+
+/* op with a register as its other operand; for op MOV and the like, to = from. */
+static void rr(struct jit *j, bool wide, int op, int reg, int rm)
+{
+    opcode(j, wide, op, reg, 0, rm, true);
+    byte(j, 0xc0 | (reg & 7) << 3 | (rm & 7));
+}
+
+static void memory_operand(struct jit *j, int reg, int base, int index, int scale, int disp)
+{
+    unsigned mod = !disp && (base & 7) != RBP ? 0 : disp == (int8_t)disp ? 1 : 2;
+
+    if (index >= 0 || (base & 7) == RSP) {
+        byte(j, mod << 6 | (reg & 7) << 3 | 4);
+        byte(j, (unsigned)scale << 6 | (index >= 0 ? index & 7 : 4) << 3 | (base & 7));
+    } else {
+        byte(j, mod << 6 | (reg & 7) << 3 | (base & 7));
+    }
+    if (mod == 1)
+        byte(j, (unsigned)disp);
+    else if (mod == 2)
+        word(j, (uint32_t)disp);
+}
+
+/* With [base + (index << scale) + disp]; index -1 for none. */
+static void rx(struct jit *j, bool wide, int op, int reg, int base, int index, int scale, int disp)
+{
+    opcode(j, wide, op, reg, index < 0 ? 0 : index, base, false);
+    memory_operand(j, reg, base, index, scale, disp);
+}
+
+static void rm(struct jit *j, bool wide, int op, int reg, int base, int disp)
+{
+    rx(j, wide, op, reg, base, -1, 0, disp);
+}
+
+static void mov(struct jit *j, bool wide, int to, int from)
+{
+    if (to != from || !wide)
+        rr(j, wide, MOV, from, to);
+}
+
+/* op: ADD, OR, AND, SUB, XOR or CMP. */
+static void alu_imm(struct jit *j, bool wide, int op, int reg, int32_t imm)
+{
+    bool small = imm == (int8_t)imm;
+
+    opcode(j, wide, small ? 0x83 : 0x81, 0, 0, reg, true);
+    byte(j, 0xc0 | (op & 0x38) | (reg & 7));
+    if (small)
+        byte(j, (unsigned)imm);
+    else
+        word(j, (uint32_t)imm);
+}
+
+static void alu_mem_imm(struct jit *j, bool wide, int op, int base, int disp, int32_t imm)
+{
+    bool small = imm == (int8_t)imm;
+
+    opcode(j, wide, small ? 0x83 : 0x81, 0, 0, base, false);
+    memory_operand(j, op >> 3 & 7, base, -1, 0, disp);
+    if (small)
+        byte(j, (unsigned)imm);
+    else
+        word(j, (uint32_t)imm);
+}
+
+static void cmp_byte(struct jit *j, int disp, unsigned imm)
+{
+    opcode(j, false, 0x80, 0, 0, RBX, false);
+    memory_operand(j, 7, RBX, -1, 0, disp);
+    byte(j, imm);
+}
+
+static void shift_imm(struct jit *j, bool wide, int kind, int reg, unsigned amount)
+{
+    if (!amount)
+        return;
+    opcode(j, wide, 0xc1, 0, 0, reg, true);
+    byte(j, 0xc0 | (unsigned)kind << 3 | (reg & 7));
+    byte(j, amount);
+}
+
+static void mov_imm(struct jit *j, int reg, uint64_t v)
+{
+    if (v == (uint32_t)v) {
+        if (reg >= 8)
+            byte(j, 0x41);
+        byte(j, 0xb8 | (reg & 7));
+        word(j, (uint32_t)v);
+    } else if ((int64_t)v == (int32_t)v) {
+        opcode(j, true, 0xc7, 0, 0, reg, true);
+        byte(j, 0xc0 | (reg & 7));
+        word(j, (uint32_t)v);
+    } else {
+        byte(j, 0x48 | (reg >= 8));
+        byte(j, 0xb8 | (reg & 7));
+        quad(j, v);
+    }
+}
+
+/* NOT, which leaves the flags alone. */
+static void invert(struct jit *j, bool wide, int reg)
+{
+    int flags = j->flags;
+
+    opcode(j, wide, 0xf7, 0, 0, reg, true);
+    byte(j, 0xc0 | 2 << 3 | (reg & 7));
+    j->flags = flags;
+}
+
+/* MUL or IMUL of RAX to RDX:RAX. */
+static void multiply(struct jit *j, bool is_signed, int reg)
+{
+    opcode(j, true, 0xf7, 0, 0, reg, true);
+    byte(j, 0xc0 | (is_signed ? 5 : 4) << 3 | (reg & 7));
+}
+
+static void setcc_mem(struct jit *j, int cc, int disp)
+{
+    opcode(j, false, OF | 0x90 | cc, 0, 0, RBX, false);
+    memory_operand(j, 0, RBX, -1, 0, disp);
+}
+
+/* VEX, for 128-bit vectors and general registers. pp: 1 for 66, 2 for F3, 3 for F2. */
+static void vex(struct jit *j, bool wide, int pp, int map, int op, int reg, int v, int index, int base)
+{
+    byte(j, 0xc4);
+    byte(j, (~reg >> 3 & 1) << 7 | (~index >> 3 & 1) << 6 | (~base >> 3 & 1) << 5 | (unsigned)map);
+    byte(j, (unsigned)wide << 7 | (~v & 15) << 3 | (unsigned)pp);
+    byte(j, (unsigned)op);
+}
+
+static void vex_rr(struct jit *j, bool wide, int pp, int map, int op, int reg, int v, int rm)
+{
+    vex(j, wide, pp, map, op, reg, v, 0, rm);
+    byte(j, 0xc0 | (reg & 7) << 3 | (rm & 7));
+}
+
+static void vex_rm(struct jit *j, int pp, int map, int op, int reg, int v, int base, int index, int disp)
+{
+    vex(j, false, pp, map, op, reg, v, index < 0 ? 0 : index, base);
+    memory_operand(j, reg, base, index, 0, disp);
+}
+
+/* With an operand at an absolute address. */
+static void vex_abs(struct jit *j, int pp, int map, int op, int reg, int v, uint32_t at)
+{
+    vex(j, false, pp, map, op, reg, v, 0, 0);
+    byte(j, (reg & 7) << 3 | 4);
+    byte(j, 0x25);
+    word(j, at);
+}
+
+/* Jumps return where their distance is, for land(). */
+static uint8_t *jump(struct jit *j, int cc)
+{
+    if (cc == ALWAYS) {
+        byte(j, 0xe9);
+    } else {
+        byte(j, 0x0f);
+        byte(j, 0x80 | (unsigned)cc);
+    }
+    word(j, 0);
+    return j->p - 4;
+}
+
+static void set_target(uint8_t *distance, const uint8_t *target)
+{
+    int32_t d = (int32_t)(target - (distance + 4));
+
+    memcpy(distance, &d, 4);
+}
+
+static void land(struct jit *j, uint8_t *distance) { set_target(distance, j->p); }
+static void jump_to(struct jit *j, const uint8_t *target) { set_target(jump(j, ALWAYS), target); }
+
+static void call(struct jit *j, uintptr_t function)
+{
+    mov_imm(j, RAX, function);
+    byte(j, 0xff);
+    byte(j, 0xd0);
+    j->flags = NONE;
+}
+
+/* ---- Guest registers in host registers ---- */
+
+enum { R_ZERO = 31, R_UNUSED = 32, R_SP = 33 };
+
+static int reg_disp(int g) { return CPU(r) + 8 * g; }
+
+static void forget(struct jit *j, int h)
+{
+    if (j->guest[h] >= 0)
+        j->where[(int)j->guest[h]] = -1;
+    j->guest[h] = -1;
+    j->dirty &= (uint16_t)~(1u << h);
+}
+
+static void write_back(struct jit *j, int h)
+{
+    if (j->dirty >> h & 1)
+        rm(j, true, MOV, h, RBX, reg_disp(j->guest[h]));
+    j->dirty &= (uint16_t)~(1u << h);
+}
+
+/* Write back the registers of a set; also forget them if asked to. */
+static void flush(struct jit *j, unsigned set, bool drop)
+{
+    for (int h = 0; h < 16; h++)
+        if (set >> h & 1 && j->guest[h] >= 0) {
+            write_back(j, h);
+            if (drop)
+                forget(j, h);
+        }
+}
+
+static int allocate(struct jit *j, int g)
+{
+    static const int8_t order[] = { RBP, R14, R15, RSI, RDI, R8, R9, R10, R11 };
+    int best = -1;
+
+    for (unsigned i = 0; i < sizeof(order); i++) {
+        int h = order[i];
+
+        if (j->pinned >> h & 1)
+            continue;
+        if (j->guest[h] < 0) {
+            best = h;
+            break;
+        }
+        if (best < 0 || j->used[h] < j->used[best])
+            best = h;
+    }
+    if (j->guest[best] >= 0) {
+        write_back(j, best);
+        forget(j, best);
+    }
+    j->guest[best] = (int8_t)g;
+    j->where[g] = (int8_t)best;
+    return best;
+}
+
+static int touch(struct jit *j, int h)
+{
+    j->used[h] = ++j->clock;
+    j->pinned |= (uint16_t)(1u << h);
+    return h;
+}
+
+/* A host register with the value of a guest register, which stays until the instruction is done. */
+static int use(struct jit *j, int g)
+{
+    int h = j->where[g];
+
+    if (h < 0) {
+        h = allocate(j, g);
+        if (g == R_ZERO)
+            mov_imm(j, h, 0);
+        else
+            rm(j, true, LOAD, h, RBX, reg_disp(g));
+    }
+    return touch(j, h);
+}
+
+/* One to put a new value in. If the guest register is in use already, it is the same. */
+static int def(struct jit *j, int g)
+{
+    int h = j->where[g];
+
+    if (h < 0)
+        h = allocate(j, g);
+    if (g != R_UNUSED)
+        j->dirty |= (uint16_t)(1u << h);
+    if (g == R_SP)
+        j->sp_aligned = false;
+    return touch(j, h);
+}
+
+/* ---- Leaving a block ---- */
+
+static unsigned here(const struct jit *j) { return j->offset + 4 * j->index; }
+
+/* cpu->pc = an address in or near the page. Changes the host's flags. */
+static void set_pc(struct jit *j, int offset, int temp)
+{
+    rm(j, true, LOAD, temp, RBX, CPU(fetch_va));
+    rm(j, true, LEA, temp, temp, offset);
+    rm(j, true, MOV, temp, RBX, CPU(pc));
+}
+
+/* To an address in or near the page. Registers have been written back. */
+static void go_to(struct jit *j, int offset)
+{
+    if (offset >= 0 && offset < 4096) {
+        uint8_t *site;
+
+        if (j->page->block[offset / 4]) {
+            jump_to(j, (const uint8_t *)(uintptr_t)j->page->block[offset / 4]);
+            return;
+        }
+        /* jit_link() will make this jump, which goes on right here for now, a direct one. */
+        site = jump(j, ALWAYS);
+        land(j, site);
+        set_pc(j, offset, RAX);
+        mov_imm(j, RSI, address(site));
+        jump_to(j, j->link);
+        return;
+    }
+    rm(j, true, LOAD, RAX, RBX, CPU(fetch_va));
+    rm(j, true, LEA, RAX, RAX, offset);
+    jump_to(j, j->lookup);
+}
+
+static struct detour *new_detour(struct jit *j, uint32_t op)
+{
+    struct detour *d = &j->detours[j->ndetours++];
+
+    *d = (struct detour){ .index = j->index, .op = op, .dirty = j->dirty };
+    memcpy(d->before, j->guest, sizeof(d->before));
+    return d;
+}
+
+static void detour_if(struct jit *j, struct detour *d, int cc) { d->jump[d->jumps++] = jump(j, cc); }
+
+static void detour_returns(struct jit *j, struct detour *d)
+{
+    d->resume = j->p;
+    memcpy(d->after, j->guest, sizeof(d->after));
+}
+
+static void call_handler(struct jit *j, uint32_t op)
+{
+    const struct fast_op *o = (const struct fast_op *)(uintptr_t)op;
+
+    rr(j, true, MOV, RBX, RDI);
+    mov_imm(j, RSI, op);
+    call(j, (uintptr_t)o->run);
+    rr(j, false, TEST, RAX, RAX);
+}
+
+static void emit_detour(struct jit *j, const struct detour *d, unsigned n)
+{
+    uint8_t *ok = NULL;
+
+    for (unsigned i = 0; i < d->jumps; i++)
+        land(j, d->jump[i]);
+    for (int h = 0; h < 16; h++)
+        if (d->dirty >> h & 1)
+            rm(j, true, MOV, h, RBX, reg_disp(d->before[h]));
+    set_pc(j, (int)(j->offset + 4 * d->index), RCX);
+    if (!d->only_fail) {
+        call_handler(j, d->op);
+        ok = jump(j, CC_E);
+    }
+    mov_imm(j, RCX, n - 1 - d->index);
+    jump_to(j, j->fault);
+    if (d->only_fail)
+        return;
+    land(j, ok);
+    for (int h = 0; h < 16; h++)
+        if (d->after[h] >= 0 && d->after[h] != R_UNUSED)
+            rm(j, true, LOAD, h, RBX, reg_disp(d->after[h]));
+    jump_to(j, d->resume);
+}
+
+/* ---- Condition flags ---- */
+
+/* Keep the host's flags after an ADD, SUB or logical operation in the guest's. */
+static void save_flags(struct jit *j, int kind)
+{
+    setcc_mem(j, CC_S, CPU(n));
+    setcc_mem(j, CC_E, CPU(z));
+    if (kind == AFTER_LOGIC) {
+        opcode(j, false, P66 | 0xc7, 0, 0, RBX, false);
+        memory_operand(j, 0, RBX, -1, 0, CPU(c));
+        byte(j, 0);
+        byte(j, 0);
+    } else {
+        setcc_mem(j, kind == AFTER_ADD ? CC_B : CC_AE, CPU(c));
+        setcc_mem(j, CC_O, CPU(v));
+    }
+    j->flags = kind;
+}
+_Static_assert(offsetof(struct cpu, v) == offsetof(struct cpu, n) + 3 && offsetof(struct cpu, c) == offsetof(struct cpu, n) + 2,
+               "the flags must be in order");
+
+/* The host condition for a guest condition. May use RCX. */
+static int condition(struct jit *j, unsigned cond)
+{
+    static const uint8_t after_sub[] = { CC_E, CC_NE, CC_AE, CC_B, CC_S, CC_NS, CC_O, CC_NO,
+                                         CC_A, CC_BE, CC_GE, CC_L, CC_G, CC_LE };
+    static const uint8_t after_logic[] = { CC_E, CC_NE, NEVER, ALWAYS, CC_S, CC_NS, NEVER, ALWAYS,
+                                           NEVER, ALWAYS, CC_GE, CC_L, CC_G, CC_LE };
+    unsigned odd = cond & 1;
+
+    if (cond >= 14)
+        return ALWAYS;
+    if (j->flags == AFTER_SUB)
+        return after_sub[cond];
+    if (j->flags == AFTER_LOGIC)
+        return after_logic[cond];
+    if (j->flags == AFTER_ADD && cond >> 1 != 4)
+        return cond >> 1 == 1 ? (odd ? CC_AE : CC_B) : after_sub[cond];
+    switch (cond >> 1) {
+    case 0: cmp_byte(j, CPU(z), 0); return odd ? CC_E : CC_NE;
+    case 1: cmp_byte(j, CPU(c), 0); return odd ? CC_E : CC_NE;
+    case 2: cmp_byte(j, CPU(n), 0); return odd ? CC_E : CC_NE;
+    case 3: cmp_byte(j, CPU(v), 0); return odd ? CC_E : CC_NE;
+    case 4:                                             /* C and not Z: C > Z */
+        rm(j, false, MOVZXB, RCX, RBX, CPU(c));
+        rm(j, false, BYTE | 0x3a, RCX, RBX, CPU(z));
+        return odd ? CC_BE : CC_A;
+    case 5:
+        rm(j, false, MOVZXB, RCX, RBX, CPU(n));
+        rm(j, false, BYTE | 0x3a, RCX, RBX, CPU(v));
+        return odd ? CC_NE : CC_E;
+    default:
+        rm(j, false, MOVZXB, RCX, RBX, CPU(n));
+        rm(j, false, BYTE | 0x32, RCX, RBX, CPU(v));
+        rm(j, false, BYTE | 0x0a, RCX, RBX, CPU(z));
+        return odd ? CC_NE : CC_E;
+    }
+}
+
+/* ---- Integer instructions. These return false for what they leave to the interpreter. ---- */
+
+static int dest(unsigned r) { return r == 31 ? R_UNUSED : (int)r; }
+static int or_sp(unsigned r) { return r == 31 ? R_SP : (int)r; }
+
+/* to = a op b. */
+static void three(struct jit *j, bool wide, int op, int to, int a, int b)
+{
+    if (to == b && to != a) {
+        if (op == SUB) {
+            mov(j, true, RCX, a);
+            rr(j, wide, SUB, b, RCX);
+            mov(j, true, to, RCX);
+            return;
+        }
+        b = a;                      /* all others do not mind */
+    } else if (to != a) {
+        mov(j, true, to, a);
+    }
+    rr(j, wide, op, b, to);
+}
+
+static void three_imm(struct jit *j, bool wide, int op, int to, int a, uint64_t imm)
+{
+    if (wide && (int64_t)imm != (int32_t)imm) {
+        mov_imm(j, RAX, imm);
+        three(j, true, op, to, a, RAX);
+        return;
+    }
+    if (to != a)
+        mov(j, true, to, a);
+    alu_imm(j, wide, op, to, (int32_t)imm);
+}
+
+static bool dp_imm(struct jit *j, uint32_t insn, const struct fast_op *op)
+{
+    bool sf = bit(insn, 31);
+    unsigned opc = bits(insn, 30, 29), immr = bits(insn, 21, 16), imms = bits(insn, 15, 10), width = sf ? 64 : 32;
+    unsigned rn = bits(insn, 9, 5), rd = bits(insn, 4, 0);
+    int a, d;
+
+    switch (bits(insn, 25, 23)) {
+    case 0: case 1:
+        d = def(j, dest(rd));
+        rm(j, true, LOAD, d, RBX, CPU(fetch_va));
+        /* Both offsets fit into 33 bits. */
+        if (sf && (int64_t)op->imm != (int32_t)op->imm) {
+            mov_imm(j, RAX, op->imm);
+            rx(j, true, LEA, d, d, RAX, 0, 0);
+        } else {
+            rm(j, true, LEA, d, d, (int)(int64_t)op->imm + (sf ? 0 : (int)here(j)));
+        }
+        return true;
+    case 2: {
+        uint32_t imm = bits(insn, 21, 10) << (bit(insn, 22) ? 12 : 0);
+        bool sub = opc & 2;
+
+        if (!(opc & 1)) {
+            bool aligned = j->sp_aligned && rn == 31 && !(imm & 15);
+
+            a = use(j, or_sp(rn));
+            d = def(j, or_sp(rd));
+            if (imm)
+                rm(j, sf, LEA, d, a, sub ? -(int)imm : (int)imm);
+            else
+                mov(j, sf, d, a);
+            if (rd == 31)
+                j->sp_aligned = aligned && sf;
+            return true;
+        }
+        a = use(j, or_sp(rn));
+        if (sub && rd == 31) {
+            alu_imm(j, sf, CMP, a, (int32_t)imm);
+        } else {
+            d = def(j, dest(rd));
+            three_imm(j, sf, sub ? SUB : ADD, d, a, imm);
+        }
+        save_flags(j, sub ? AFTER_SUB : AFTER_ADD);
+        return true;
+    }
+    case 4: {
+        static const int ops[] = { AND, OR, XOR, AND };
+        uint64_t mask, unused;
+
+        if (!decode_bit_masks(bit(insn, 22), imms, immr, true, width, &mask, &unused) || (!sf && bit(insn, 22)))
+            return false;
+        mask &= ones(width);
+        if (opc == 1 && rn == 31) {
+            mov_imm(j, def(j, or_sp(rd)), mask);
+            return true;
+        }
+        a = use(j, (int)rn);
+        d = def(j, opc == 3 ? dest(rd) : or_sp(rd));
+        three_imm(j, sf, ops[opc], d, a, mask);
+        if (opc == 3)
+            save_flags(j, AFTER_LOGIC);
+        return true;
+    }
+    case 5: {
+        unsigned hw = bits(insn, 22, 21) * 16;
+        uint64_t imm = (uint64_t)bits(insn, 20, 5) << hw;
+
+        if (opc == 1 || (!sf && hw > 16) || rd == 31)
+            return false;
+        if (opc != 3) {
+            mov_imm(j, def(j, (int)rd), op->imm);
+            return true;
+        }
+        d = use(j, (int)rd);
+        def(j, (int)rd);
+        if (!sf)
+            mov(j, false, d, d);
+        if (!hw) {
+            opcode(j, false, P66 | 0xc7, 0, 0, d, true);
+            byte(j, 0xc0 | (d & 7));
+            byte(j, (unsigned)imm);
+            byte(j, (unsigned)imm >> 8);
+            return true;
+        }
+        mov_imm(j, RAX, ~(0xffffull << hw));
+        rr(j, true, AND, RAX, d);
+        mov_imm(j, RAX, imm);
+        rr(j, true, OR, RAX, d);
+        return true;
+    }
+    case 6: {
+        unsigned left, right;
+
+        if (opc == 3 || bit(insn, 22) != sf || (!sf && (immr > 31 || imms > 31)))
+            return false;
+        a = use(j, (int)rn);
+        if (opc == 1) {                                 /* BFM */
+            unsigned length = imms >= immr ? imms - immr + 1 : imms + 1, low = imms >= immr ? 0 : width - immr;
+            uint64_t field = length == 64 ? ~0ull : (1ull << length) - 1;
+
+            if (rd == 31)
+                return true;
+            mov(j, true, RCX, a);
+            shift_imm(j, true, SHL, RCX, 63 - imms);
+            shift_imm(j, true, SHR, RCX, 64 - length);
+            shift_imm(j, true, SHL, RCX, low);
+            d = use(j, (int)rd);
+            def(j, (int)rd);
+            three_imm(j, true, AND, d, d, ~(field << low) & (sf ? ~0ull : 0xffffffff));
+            rr(j, true, OR, RCX, d);
+            return true;
+        }
+        d = def(j, dest(rd));
+        if (!immr && opc == 0 && imms == 31 && sf) {
+            rr(j, true, MOVSXD, d, a);
+        } else if (!immr && (imms == 7 || imms == 15)) {
+            rr(j, sf && !opc, opc ? (imms == 7 ? MOVZXB : MOVZXH) : (imms == 7 ? MOVSXB : MOVSXH), d, a);
+        } else if (!immr && opc && imms < 31) {
+            three_imm(j, false, AND, d, a, (1u << (imms + 1)) - 1);
+        } else if (imms == width - 1) {                 /* LSR, ASR */
+            if (d != a || !sf)
+                mov(j, sf, d, a);
+            shift_imm(j, sf, opc ? SHR : SAR, d, immr);
+        } else if (opc && imms + 1 == immr) {           /* LSL */
+            if (d != a || !sf)
+                mov(j, sf, d, a);
+            shift_imm(j, sf, SHL, d, width - immr);
+        } else {
+            left = 63 - imms;
+            right = imms >= immr ? left + immr : left - (width - immr);
+            mov(j, true, d, a);
+            shift_imm(j, true, SHL, d, left);
+            shift_imm(j, true, opc ? SHR : SAR, d, right);
+            if (!sf)
+                mov(j, false, d, d);
+        }
+        return true;
+    }
+    case 7: {                                           /* EXTR */
+        unsigned m = bits(insn, 20, 16);
+        int low;
+
+        if (opc || bit(insn, 21) || bit(insn, 22) != sf || (!sf && imms > 31))
+            return false;
+        low = use(j, (int)m);
+        a = use(j, (int)rn);
+        d = def(j, dest(rd));
+        mov(j, sf, RAX, low);
+        if (m == rn) {
+            shift_imm(j, sf, ROR, RAX, imms);
+        } else if (imms) {
+            rr(j, sf, OF | 0xac, a, RAX);               /* SHRD */
+            byte(j, imms);
+        }
+        mov(j, true, d, RAX);
+        return true;
+    }
+    }
+    return false;
+}
+
+/* A register shifted by a constant: another host register if there is something to do. */
+static int shifted(struct jit *j, bool sf, unsigned r, unsigned type, unsigned amount)
+{
+    static const int kinds[] = { SHL, SHR, SAR, ROR };
+    int h = use(j, (int)r);
+
+    if (!amount)
+        return h;
+    mov(j, sf, RAX, h);
+    shift_imm(j, sf, kinds[type], RAX, amount);
+    return RAX;
+}
+
+/* A register extended and shifted, in RAX. */
+static void extended(struct jit *j, unsigned r, unsigned option, unsigned amount)
+{
+    static const int ops[] = { MOVZXB, MOVZXH, LOAD, LOAD, MOVSXB, MOVSXH, MOVSXD, LOAD };
+    int h = use(j, (int)r);
+
+    rr(j, option >= 3, ops[option], RAX, h);
+    shift_imm(j, true, SHL, RAX, amount);
+}
+
+static void add_sub(struct jit *j, bool sf, unsigned opc, unsigned rd, int a, int b)
+{
+    bool sub = opc & 2;
+    int d;
+
+    if (!(opc & 1)) {
+        d = def(j, (int)rd);
+        if (sub)
+            three(j, sf, SUB, d, a, b);
+        else if (d == a)
+            rr(j, sf, ADD, b, d);
+        else
+            rx(j, sf, LEA, d, a, b, 0, 0);
+        return;
+    }
+    if (sub && rd == R_UNUSED)
+        rr(j, sf, CMP, b, a);
+    else
+        three(j, sf, sub ? SUB : ADD, def(j, (int)rd), a, b);
+}
+
+static bool dp_reg(struct jit *j, uint32_t insn)
+{
+    bool sf = bit(insn, 31);
+    unsigned opc = bits(insn, 30, 29), amount = bits(insn, 15, 10), type = bits(insn, 23, 22);
+    unsigned m = bits(insn, 20, 16), n = bits(insn, 9, 5), rd = bits(insn, 4, 0);
+    int a, b, d, cc;
+
+    if ((insn & 0x1f000000) == 0x0a000000) {            /* logical, shifted register */
+        static const int ops[] = { AND, OR, XOR, AND };
+        bool negate = bit(insn, 21);
+
+        if (!sf && amount > 31)
+            return false;
+        if (opc == 1 && n == 31) {                      /* MOV, MVN */
+            b = shifted(j, sf, m, type, amount);
+            d = def(j, dest(rd));
+            mov(j, sf, d, b);
+            if (negate)
+                invert(j, sf, d);
+            return true;
+        }
+        a = use(j, (int)n);
+        b = shifted(j, sf, m, type, amount);
+        if (negate) {
+            if (b != RAX)
+                mov(j, true, RAX, b);
+            invert(j, true, RAX);
+            b = RAX;
+        }
+        if (opc == 3 && rd == 31) {
+            rr(j, sf, TEST, a, b);
+        } else {
+            d = def(j, dest(rd));
+            if (a == b && opc != 2)
+                mov(j, sf, d, a);
+            if (a != b || opc == 2)
+                three(j, sf, ops[opc], d, a, b);
+            else if (opc == 3)
+                rr(j, sf, TEST, d, d);
+        }
+        if (opc == 3)
+            save_flags(j, AFTER_LOGIC);
+        return true;
+    }
+    if ((insn & 0x1f200000) == 0x0b000000) {            /* add and subtract, shifted register */
+        if (type == 3 || (!sf && amount > 31))
+            return false;
+        a = use(j, (int)n);
+        if (!opc && !type && amount && amount <= 3) {
+            b = use(j, (int)m);
+            rx(j, sf, LEA, def(j, dest(rd)), a, b, (int)amount, 0);
+            return true;
+        }
+        b = shifted(j, sf, m, type, amount);
+        add_sub(j, sf, opc, (unsigned)dest(rd), a, b);
+        if (opc & 1)
+            save_flags(j, opc & 2 ? AFTER_SUB : AFTER_ADD);
+        return true;
+    }
+    if ((insn & 0x1fe00000) == 0x0b200000) {            /* add and subtract, extended register */
+        unsigned shift = bits(insn, 12, 10);
+
+        if (shift > 4)
+            return false;
+        a = use(j, or_sp(n));
+        extended(j, m, bits(insn, 15, 13), shift);
+        add_sub(j, sf, opc, (unsigned)(opc & 1 ? dest(rd) : or_sp(rd)), a, RAX);
+        if (opc & 1)
+            save_flags(j, opc & 2 ? AFTER_SUB : AFTER_ADD);
+        return true;
+    }
+    if ((insn & 0x3fe00800) == 0x1a800000) {            /* conditional select */
+        unsigned cond = bits(insn, 15, 12);
+        bool inverted = bit(insn, 30), plus = bit(insn, 10);
+
+        if (n == 31 && m == 31 && cond < 14 && inverted != plus) {      /* CSET, CSETM */
+            cc = condition(j, cond ^ 1);
+            if (cc == ALWAYS || cc == NEVER) {
+                mov_imm(j, def(j, dest(rd)), cc == NEVER ? 0 : !inverted ? 1 : sf ? ~0ull : 0xffffffff);
+                return true;
+            }
+            opcode(j, false, OF | 0x90 | cc, 0, 0, RAX, true);
+            byte(j, 0xc0);
+            d = def(j, dest(rd));
+            rr(j, false, MOVZXB, d, RAX);
+            if (inverted) {
+                opcode(j, sf, 0xf7, 0, 0, d, true);     /* NEG */
+                byte(j, 0xc0 | 3 << 3 | (d & 7));
+            }
+            return true;
+        }
+        a = use(j, (int)n);
+        b = use(j, (int)m);
+        mov(j, true, RAX, b);
+        if (inverted)
+            invert(j, true, RAX);
+        if (plus)
+            rm(j, true, LEA, RAX, RAX, 1);
+        cc = condition(j, cond);
+        d = def(j, dest(rd));
+        if (cc == ALWAYS) {
+            mov(j, sf, d, a);
+            return true;
+        }
+        if (cc != NEVER)
+            rr(j, sf, OF | 0x40 | cc, RAX, a);
+        mov(j, sf, d, RAX);
+        return true;
+    }
+    if ((insn & 0x3fe00410) == 0x3a400000) {            /* CCMP, CCMN */
+        unsigned flags = bits(insn, 3, 0);
+        bool sub = bit(insn, 30), immediate = bit(insn, 11);
+        uint8_t *skip = NULL, *done = NULL;
+
+        a = use(j, (int)n);
+        b = immediate ? -1 : use(j, (int)m);
+        cc = condition(j, bits(insn, 15, 12));
+        if (cc != ALWAYS) {
+            if (cc != NEVER)
+                skip = jump(j, cc);
+            opcode(j, false, 0xc7, 0, 0, RBX, false);
+            memory_operand(j, 0, RBX, -1, 0, CPU(n));
+            word(j, (flags >> 3 & 1) | (flags >> 2 & 1) << 8 | (flags >> 1 & 1) << 16 | (flags & 1) << 24);
+            if (cc == NEVER) {
+                j->flags = NONE;
+                return true;
+            }
+            done = jump(j, ALWAYS);
+            land(j, skip);
+        }
+        if (sub) {
+            if (immediate)
+                alu_imm(j, sf, CMP, a, (int32_t)m);
+            else
+                rr(j, sf, CMP, b, a);
+        } else {
+            mov(j, true, RAX, a);
+            if (immediate)
+                alu_imm(j, sf, ADD, RAX, (int32_t)m);
+            else
+                rr(j, sf, ADD, b, RAX);
+        }
+        save_flags(j, sub ? AFTER_SUB : AFTER_ADD);
+        if (done) {
+            land(j, done);
+            j->flags = NONE;
+        }
+        return true;
+    }
+    if ((insn & 0x7f000000) == 0x1b000000) {            /* multiply */
+        unsigned kind = bits(insn, 23, 21), ra = bits(insn, 14, 10);
+        bool subtract = bit(insn, 15), is_signed = kind < 4;
+
+        if (kind == 0) {
+            a = use(j, (int)n);
+            b = use(j, (int)m);
+            mov(j, true, RAX, a);
+            rr(j, sf, IMUL, RAX, b);
+        } else if (sf && (kind == 1 || kind == 5)) {    /* SMADDL, UMADDL and so on */
+            a = use(j, (int)n);
+            b = use(j, (int)m);
+            rr(j, is_signed, is_signed ? MOVSXD : LOAD, RAX, a);
+            rr(j, is_signed, is_signed ? MOVSXD : LOAD, RCX, b);
+            rr(j, true, IMUL, RAX, RCX);
+        } else if (sf && (kind == 2 || kind == 6) && !subtract) {       /* SMULH, UMULH */
+            a = use(j, (int)n);
+            b = use(j, (int)m);
+            mov(j, true, RAX, a);
+            multiply(j, is_signed, b);
+            mov(j, true, def(j, dest(rd)), RDX);
+            return true;
+        } else {
+            return false;
+        }
+        if (ra == 31 && !subtract) {
+            mov(j, sf, def(j, dest(rd)), RAX);
+            return true;
+        }
+        a = use(j, (int)ra);
+        d = def(j, dest(rd));
+        if (!subtract) {
+            rx(j, sf, LEA, d, a, RAX, 0, 0);
+        } else {
+            mov(j, true, RCX, a);
+            rr(j, sf, SUB, RAX, RCX);
+            mov(j, true, d, RCX);
+        }
+        return true;
+    }
+    if ((insn & 0x7fe0f000) == 0x1ac02000) {            /* LSLV, LSRV, ASRV, RORV */
+        unsigned kind = bits(insn, 11, 10);
+
+        a = use(j, (int)n);
+        b = use(j, (int)m);
+        if (kind == 3) {
+            mov(j, true, RCX, b);
+            mov(j, true, RAX, a);
+            opcode(j, sf, 0xd3, 0, 0, RAX, true);
+            byte(j, 0xc0 | ROR << 3);
+            mov(j, true, def(j, dest(rd)), RAX);
+        } else {
+            static const int prefixes[] = { 1, 3, 2 };  /* SHLX, SHRX, SARX */
+
+            vex_rr(j, sf, prefixes[kind], 2, 0xf7, def(j, dest(rd)), b, a);
+        }
+        return true;
+    }
+    if ((insn & 0x7fe0fc00) == 0x1ac00800) {            /* UDIV */
+        uint8_t *zero;
+
+        a = use(j, (int)n);
+        b = use(j, (int)m);
+        d = def(j, dest(rd));
+        mov(j, sf, RCX, b);
+        mov_imm(j, RAX, 0);
+        mov_imm(j, RDX, 0);
+        rr(j, true, TEST, RCX, RCX);
+        zero = jump(j, CC_E);
+        mov(j, sf, RAX, a);
+        opcode(j, sf, 0xf7, 0, 0, RCX, true);
+        byte(j, 0xc0 | 6 << 3 | RCX);
+        land(j, zero);
+        mov(j, true, d, RAX);
+        return true;
+    }
+    if ((insn & 0x7ffff000) == 0x5ac00000 || (insn & 0x7ffff000) == 0x5ac01000) {
+        unsigned kind = bits(insn, 15, 10);
+
+        if (kind == 4) {                                /* CLZ */
+            a = use(j, (int)n);
+            rr(j, sf, LZCNT, def(j, dest(rd)), a);
+            return true;
+        }
+        if (kind == 2 || (sf && kind == 3)) {           /* REV32, REV */
+            a = use(j, (int)n);
+            mov(j, true, RAX, a);
+            if (sf)
+                byte(j, 0x48);
+            byte(j, 0x0f);
+            byte(j, 0xc8);                              /* BSWAP */
+            if (sf && kind == 2)
+                shift_imm(j, true, ROR, RAX, 32);
+            mov(j, true, def(j, dest(rd)), RAX);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- Loads and stores ---- */
+
+enum addressing { OFFSET, PRE, POST, INDEX, LITERAL };
+
+/*
+ * Look up the address in RAX, for an access of size bytes in units of align. Afterwards
+ * [RAX + RCX] is where it goes in host memory.
+ */
+static void find_memory(struct jit *j, struct detour *d, unsigned size, unsigned align, bool write)
+{
+    rr(j, false, MOV, RAX, RCX);
+    shift_imm(j, false, SHR, RCX, 6);
+    alu_imm(j, false, AND, RCX, (TLB_SIZE - 1) << 6);
+    /* The tag comes out wrong if the access is misaligned or goes into the next page. */
+    if (size > align)
+        rm(j, true, LEA, RDX, RAX, (int)(size - align));
+    else
+        rr(j, true, MOV, RAX, RDX);
+    alu_imm(j, true, AND, RDX, (int32_t)(~0xfffu | (align - 1)));
+    rx(j, true, CMP, RDX, R12, RCX, 0, write ? TLB(tag_w) : TLB(tag_r));
+    detour_if(j, d, CC_NE);
+    rx(j, true, LOAD, RCX, R12, RCX, 0, TLB(addend));
+}
+
+/* The address goes to RAX. */
+static void find_address(struct jit *j, uint32_t insn, enum addressing mode, int64_t imm, unsigned scale,
+                        struct detour *d)
+{
+    unsigned rn = bits(insn, 9, 5);
+    int base, index = -1;
+
+    if (mode == LITERAL) {
+        rm(j, true, LOAD, RAX, RBX, CPU(fetch_va));
+        rm(j, true, LEA, RAX, RAX, (int)here(j) + (int)imm);
+        return;
+    }
+    /* No register may move after the first jump to the detour. */
+    base = use(j, or_sp(rn));
+    if (mode == INDEX)
+        index = use(j, (int)bits(insn, 20, 16));
+    d->dirty = j->dirty;
+    memcpy(d->before, j->guest, sizeof(d->before));
+    if (rn == 31 && !j->sp_aligned) {
+        opcode(j, false, BYTE | 0xf6, 0, 0, base, true);
+        byte(j, 0xc0 | (base & 7));
+        byte(j, 15);
+        detour_if(j, d, CC_NE);
+        j->sp_aligned = true;
+    }
+    switch (mode) {
+    case OFFSET: case PRE:
+        rm(j, true, LEA, RAX, base, (int)imm);
+        break;
+    case INDEX: {
+        unsigned option = bits(insn, 15, 13);
+
+        if (option != 3 && option != 7) {
+            rr(j, option == 6, option == 6 ? MOVSXD : LOAD, RAX, index);
+            index = RAX;
+        }
+        if (scale > 3) {
+            mov(j, true, RAX, index);
+            shift_imm(j, true, SHL, RAX, scale);
+            rx(j, true, LEA, RAX, base, RAX, 0, 0);
+        } else {
+            rx(j, true, LEA, RAX, base, index, (int)scale, 0);
+        }
+        break;
+    }
+    default:
+        mov(j, true, RAX, base);
+    }
+}
+
+static void write_back_base(struct jit *j, uint32_t insn, enum addressing mode, int64_t imm)
+{
+    unsigned rn = bits(insn, 9, 5);
+    bool aligned = rn == 31 && !(imm & 15);
+
+    if (mode != PRE && mode != POST)
+        return;
+    def(j, or_sp(rn));
+    rm(j, true, LEA, j->where[or_sp(rn)], j->where[or_sp(rn)], (int)imm);
+    if (rn == 31)
+        j->sp_aligned = aligned;
+}
+
+/* XMM0 or 1 to a vector register, and clear the rest. */
+static void set_vector(struct jit *j, int x, unsigned r)
+{
+    int at = CPU(vr) + (int)(r * sizeof(union vreg));
+
+    vex_rm(j, 2, 1, 0x7f, x, 0, RBX, -1, at);           /* VMOVDQU */
+    if (j->cpu->m->max_vl > 16) {
+        vex_rr(j, false, 1, 1, 0xef, 2, 2, 2);          /* VPXOR */
+        for (int i = 16; i < MAX_VL; i += 16)
+            vex_rm(j, 2, 1, 0x7f, 2, 0, RBX, -1, at + i);
+    }
+}
+
+/* Load 1 << size bytes from [RAX + RCX + disp] to a vector register. */
+static void load_vector(struct jit *j, int x, unsigned size, int disp)
+{
+    switch (size) {
+    case 0: case 1:
+        rx(j, false, size ? MOVZXH : MOVZXB, RDX, RAX, RCX, 0, disp);
+        vex_rr(j, false, 1, 1, 0x6e, x, 0, RDX);        /* VMOVD */
+        break;
+    case 2: vex_rm(j, 1, 1, 0x6e, x, 0, RAX, RCX, disp); break;
+    case 3: vex_rm(j, 2, 1, 0x7e, x, 0, RAX, RCX, disp); break;         /* VMOVQ */
+    default: vex_rm(j, 2, 1, 0x6f, x, 0, RAX, RCX, disp);
+    }
+}
+
+static void store_vector(struct jit *j, unsigned r, unsigned size, int disp)
+{
+    static const int ops[] = { STOREB, STOREH, MOV, MOV };
+    int at = CPU(vr) + (int)(r * sizeof(union vreg));
+
+    if (size < 4) {
+        rm(j, size == 3, LOAD, RDX, RBX, at);
+        rx(j, size == 3, ops[size], RDX, RAX, RCX, 0, disp);
+    } else {
+        vex_rm(j, 2, 1, 0x6f, 0, 0, RBX, -1, at);
+        vex_rm(j, 2, 1, 0x7f, 0, 0, RAX, RCX, disp);
+    }
+}
+
+static void load_general(struct jit *j, int to, unsigned size, bool sign, bool sf, int disp)
+{
+    static const int plain[] = { MOVZXB, MOVZXH, LOAD, LOAD }, extend[] = { MOVSXB, MOVSXH, MOVSXD };
+
+    if (sign)
+        rx(j, sf, extend[size], to, RAX, RCX, 0, disp);
+    else
+        rx(j, size == 3, plain[size], to, RAX, RCX, 0, disp);
+}
+
+/* The same from struct cpu. */
+static void load_from(struct jit *j, int to, unsigned size, bool sign, bool sf, int disp)
+{
+    static const int plain[] = { MOVZXB, MOVZXH, LOAD, LOAD }, extend[] = { MOVSXB, MOVSXH, MOVSXD };
+
+    rm(j, sign ? sf : size == 3, (sign ? extend : plain)[size], to, RBX, disp);
+}
+
+static bool load_store(struct jit *j, uint32_t insn, uint32_t op)
+{
+    unsigned size = bits(insn, 31, 30), opc = bits(insn, 23, 22), rt = bits(insn, 4, 0), rn = bits(insn, 9, 5);
+    unsigned type = bits(insn, 11, 10), rt2 = bits(insn, 14, 10), scale = 0;
+    bool vector = bit(insn, 26), load, sign = false, sf = true, indexed;
+    static const int stores[] = { STOREB, STOREH, MOV, MOV };
+    enum addressing mode;
+    struct detour *d;
+    int64_t imm = 0;
+    int v, v2;
+
+    if ((insn & 0x3a000000) == 0x28000000) {            /* pairs */
+        static const enum addressing modes[] = { OFFSET, POST, OFFSET, PRE };
+
+        load = bit(insn, 22);
+        mode = modes[bits(insn, 24, 23)];
+        indexed = mode != OFFSET;
+        if (size == 3 || (load && rt == rt2))
+            return false;
+        if (vector) {
+            size += 2;
+        } else {
+            if (size == 1 || (indexed && rn != 31 && (rt == rn || rt2 == rn)))
+                return false;
+            size = size ? 3 : 2;
+        }
+        imm = sext(bits(insn, 21, 15), 7) * (1 << size);
+        if (!load && !vector) {
+            use(j, (int)rt);
+            use(j, (int)rt2);
+        }
+        d = new_detour(j, op);
+        find_address(j, insn, mode, imm, 0, d);
+        find_memory(j, d, 2u << size, vector ? 1 : 1u << size, !load);
+        if (vector && load) {
+            load_vector(j, 0, size, 0);
+            load_vector(j, 1, size, 1 << size);
+            set_vector(j, 0, rt);
+            set_vector(j, 1, rt2);
+        } else if (vector) {
+            store_vector(j, rt, size, 0);
+            store_vector(j, rt2, size, 1 << size);
+        } else if (load) {
+            /* Both before the registers change. */
+            v = def(j, dest(rt));
+            if (rt2 == 31) {
+                load_general(j, v, size, false, true, 0);
+            } else {
+                v2 = def(j, dest(rt2));
+                load_general(j, v, size, false, true, 0);
+                load_general(j, v2, size, false, true, 1 << size);
+            }
+        } else {
+            rx(j, size == 3, MOV, j->where[rt], RAX, RCX, 0, 0);
+            rx(j, size == 3, MOV, j->where[rt2], RAX, RCX, 0, 1 << size);
+        }
+        write_back_base(j, insn, mode, imm);
+        detour_returns(j, d);
+        return true;
+    }
+    if ((insn & 0x3b000000) == 0x18000000) {            /* literals */
+        mode = LITERAL;
+        imm = sext(bits(insn, 23, 5), 19) * 4;
+        load = true;
+        if (size == 3)
+            return false;
+        if (vector) {
+            size += 2;
+        } else {
+            sign = size == 2;
+            size = size == 1 ? 3 : 2;
+        }
+    } else if ((insn & 0x3ffffc00) == 0x08dffc00 || (insn & 0x3ffffc00) == 0x38bfc000) {        /* LDAR, LDAPR */
+        mode = OFFSET;                                  /* the host's loads are in order */
+        load = true;
+    } else if ((insn & 0x3a000000) == 0x38000000) {
+        if (vector) {
+            if (bit(insn, 23)) {
+                if (size)
+                    return false;
+                size = 4;
+            }
+            load = bit(insn, 22);
+        } else {
+            load = opc != 0;
+            sign = opc >= 2;
+            sf = opc == 2;
+            if (sign && (size == 3 || (size == 2 && opc == 3)))
+                return false;
+        }
+        if (bit(insn, 24)) {
+            mode = OFFSET;
+            imm = (int64_t)bits(insn, 21, 10) << size;
+        } else if (!bit(insn, 21)) {
+            if (type == 2)
+                return false;
+            mode = type == 0 ? OFFSET : type == 1 ? POST : PRE;
+            imm = sext(bits(insn, 20, 12), 9);
+            if (mode != OFFSET && rn == rt && rn != 31 && !vector)
+                return false;
+        } else if (type == 2 && bit(insn, 14)) {
+            mode = INDEX;
+            scale = bit(insn, 12) ? size : 0;
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    v = !load && !vector ? use(j, (int)rt) : -1;
+    d = new_detour(j, op);
+    find_address(j, insn, mode, imm, scale, d);
+    find_memory(j, d, 1u << size, vector ? 1 : 1u << size, !load);
+    if (vector && load) {
+        load_vector(j, 0, size, 0);
+        set_vector(j, 0, rt);
+    } else if (vector) {
+        store_vector(j, rt, size, 0);
+    } else if (load) {
+        load_general(j, def(j, dest(rt)), size, sign, sf, 0);
+    } else {
+        rx(j, size == 3, stores[size], v, RAX, RCX, 0, 0);
+    }
+    write_back_base(j, insn, mode, imm);
+    detour_returns(j, d);
+    return true;
+}
+
+/* ---- Vector instructions ---- */
+
+static int vector_disp(unsigned r) { return CPU(vr) + (int)(r * sizeof(union vreg)); }
+
+/* The result in XMM0, of which only the lower half counts unless q. */
+static void finish_vector(struct jit *j, bool q, unsigned rd)
+{
+    if (!q)
+        vex_rr(j, false, 2, 1, 0x7e, 0, 0, 0);          /* VMOVQ */
+    set_vector(j, 0, rd);
+}
+
+/* XMM0 = Vn op Vm. The opcode with 0x100 is from the 0F38 map. */
+static void vector_op(struct jit *j, int op, unsigned n, unsigned m)
+{
+    vex_rm(j, 2, 1, 0x6f, 0, 0, RBX, -1, vector_disp(n));
+    vex_rm(j, 1, op & 0x100 ? 2 : 1, op & 0xff, 0, 0, RBX, -1, vector_disp(m));
+}
+
+static bool three_same(struct jit *j, uint32_t insn)
+{
+    unsigned size = bits(insn, 23, 22), n = bits(insn, 9, 5), m = bits(insn, 20, 16);
+    bool u = bit(insn, 29), q = bit(insn, 30);
+    static const int16_t add[] = { 0xfc, 0xfd, 0xfe, 0xd4 }, sub[] = { 0xf8, 0xf9, 0xfa, 0xfb };
+    static const int16_t eq[] = { 0x74, 0x75, 0x76, 0x129 }, gt[] = { 0x64, 0x65, 0x66, 0x137 };
+    static const int16_t max[2][3] = { { 0x13c, 0xee, 0x13d }, { 0xde, 0x13e, 0x13f } };
+    static const int16_t min[2][3] = { { 0x138, 0xea, 0x139 }, { 0xda, 0x13a, 0x13b } };
+    static const int16_t mul[] = { 0, 0xd5, 0x140 };
+
+    switch (bits(insn, 15, 11)) {
+    case 3:
+        if (u && size)                                  /* BSL, BIT, BIF */
+            return false;
+        if (u)
+            vector_op(j, 0xef, n, m);                   /* EOR */
+        else if (size == 0)
+            vector_op(j, 0xdb, n, m);                   /* AND */
+        else if (size == 1)
+            vector_op(j, 0xdf, m, n);                   /* BIC: VPANDN inverts the first */
+        else if (size == 2)
+            vector_op(j, 0xeb, n, m);                   /* ORR */
+        else
+            return false;
+        break;
+    case 6:
+        if (u || (size == 3 && !q))
+            return false;
+        vector_op(j, gt[size], n, m);
+        break;
+    case 12: case 13:
+        if (size == 3)
+            return false;
+        vector_op(j, (bit(insn, 11) ? min : max)[u][size], n, m);
+        break;
+    case 16:
+        if (size == 3 && !q)
+            return false;
+        vector_op(j, u ? sub[size] : add[size], n, m);
+        break;
+    case 17:
+        if (!u || (size == 3 && !q))
+            return false;
+        vector_op(j, eq[size], n, m);
+        break;
+    case 19:
+        if (u || size == 0 || size == 3)
+            return false;
+        vector_op(j, mul[size], n, m);
+        break;
+    default:
+        return false;
+    }
+    finish_vector(j, q, bits(insn, 4, 0));
+    return true;
+}
+
+/* DUP, INS, UMOV and SMOV. */
+static bool copy(struct jit *j, uint32_t insn)
+{
+    unsigned imm5 = bits(insn, 20, 16), size, index, n = bits(insn, 9, 5), rd = bits(insn, 4, 0);
+    bool q = bit(insn, 30);
+    static const int broadcast[] = { 0x78, 0x79, 0x58, 0x59 }, stores[] = { STOREB, STOREH, MOV, MOV };
+    int at, h;
+
+    if (!(imm5 & 15))
+        return false;
+    size = (unsigned)__builtin_ctz(imm5);
+    index = imm5 >> (size + 1);
+    at = vector_disp(n) + (int)(index << size);
+    if (bit(insn, 29)) {                                /* INS from an element */
+        if (!q || j->cpu->m->max_vl > 16)               /* it would have to clear the rest */
+            return false;
+        load_from(j, RDX, size, false, true, vector_disp(n) + (int)(bits(insn, 14, 11) >> size << size));
+        rm(j, size == 3, stores[size], RDX, RBX, vector_disp(rd) + (int)(index << size));
+        return true;
+    }
+    switch (bits(insn, 14, 11)) {
+    case 0: case 1:                                     /* DUP */
+        if (size == 3 && !q)
+            return false;
+        if (bit(insn, 11)) {
+            h = use(j, (int)n);
+            vex_rr(j, size == 3, 1, 1, 0x6e, 0, 0, h);  /* VMOVD, VMOVQ */
+            vex_rr(j, false, 1, 2, broadcast[size], 0, 0, 0);
+        } else {
+            vex_rm(j, 1, 2, broadcast[size], 0, 0, RBX, -1, at);
+        }
+        finish_vector(j, q, rd);
+        return true;
+    case 3:                                             /* INS from a general register */
+        if (!q || j->cpu->m->max_vl > 16)
+            return false;
+        h = use(j, (int)n);
+        rm(j, size == 3, stores[size], h, RBX, vector_disp(rd) + (int)(index << size));
+        return true;
+    case 7:                                             /* UMOV */
+        if (q != (size == 3))
+            return false;
+        load_from(j, def(j, dest(rd)), size, false, true, at);
+        return true;
+    case 5:                                             /* SMOV */
+        if (size == 3 || (size == 2 && !q))
+            return false;
+        load_from(j, def(j, dest(rd)), size, true, q, at);
+        return true;
+    }
+    return false;
+}
+
+static bool shift_by_constant(struct jit *j, uint32_t insn)
+{
+    unsigned immh = bits(insn, 22, 19), amount = bits(insn, 22, 16), size, width;
+    unsigned kind = bits(insn, 15, 11);
+    bool u = bit(insn, 29), q = bit(insn, 30);
+    static const int ops[] = { 0, 0x71, 0x72, 0x73 };
+
+    if (!immh)
+        return false;
+    size = 31 - (unsigned)__builtin_clz(immh);
+    width = 8u << size;
+    if (size == 0 || (size == 3 && !q))
+        return false;
+    if (kind == 0 && (u || size < 3)) {                 /* USHR, SSHR */
+        amount = 2 * width - amount;
+        kind = u ? 2 : 4;
+    } else if (kind == 10 && !u) {                      /* SHL */
+        amount -= width;
+        kind = 6;
+    } else {
+        return false;
+    }
+    vex_rm(j, 2, 1, 0x6f, 0, 0, RBX, -1, vector_disp(bits(insn, 9, 5)));
+    vex_rr(j, false, 1, 1, ops[size], (int)kind, 0, 0);
+    byte(j, amount);
+    finish_vector(j, q, bits(insn, 4, 0));
+    return true;
+}
+
+static bool vector(struct jit *j, uint32_t insn)
+{
+    unsigned rd = bits(insn, 4, 0), n = bits(insn, 9, 5);
+    uint64_t constant;
+
+    if ((insn & 0x9f200400) == 0x0e200400)
+        return three_same(j, insn);
+    if ((insn & 0x9fe08400) == 0x0e000400)
+        return copy(j, insn);
+    if ((insn & 0x9ff80400) == 0x0f000400) {
+        if (!simd_constant(insn, &constant))
+            return false;
+        mov_imm(j, RAX, constant);
+        vex_rr(j, true, 1, 1, 0x6e, 0, 0, RAX);         /* VMOVQ */
+        if (bit(insn, 30))
+            vex_rr(j, false, 1, 1, 0x6c, 0, 0, 0);      /* VPUNPCKLQDQ */
+        set_vector(j, 0, rd);
+        return true;
+    }
+    if ((insn & 0x9f800400) == 0x0f000400)
+        return shift_by_constant(j, insn);
+    switch (insn >> 10) {
+    case 0x9e660000 >> 10: case 0x1e260000 >> 10:       /* FMOV to general registers */
+        load_from(j, def(j, dest(rd)), insn >> 31 ? 3 : 2, false, true, vector_disp(n));
+        return true;
+    case 0x9e670000 >> 10: case 0x1e270000 >> 10:       /* and from them */
+        vex_rr(j, insn >> 31, 1, 1, 0x6e, 0, 0, use(j, (int)n));
+        set_vector(j, 0, rd);
+        return true;
+    case 0x1e604000 >> 10:                              /* FMOV D */
+        vex_rm(j, 2, 1, 0x7e, 0, 0, RBX, -1, vector_disp(n));
+        set_vector(j, 0, rd);
+        return true;
+    case 0x1e204000 >> 10:                              /* FMOV S */
+        vex_rm(j, 1, 1, 0x6e, 0, 0, RBX, -1, vector_disp(n));
+        set_vector(j, 0, rd);
+        return true;
+    }
+    return false;
+}
+
+/* ---- Blocks ---- */
+
+/* Call the interpreter's handler for an instruction in the middle of a block. */
+static void call_interpreter(struct jit *j, uint32_t insn, uint32_t op)
+{
+    unsigned group = bits(insn, 28, 25);
+    struct detour *d;
+
+    if (group == 7 || group == 15) {
+        /* Of the general registers these only read Rn or Rm, and only write Rd. */
+        int rd = j->where[bits(insn, 4, 0)];
+
+        flush(j, 0xffff & ~PRESERVED, true);
+        flush(j, PRESERVED, false);
+        if (rd >= 0)
+            forget(j, rd);
+        call_handler(j, op);
+        d = new_detour(j, op);
+    } else {
+        flush(j, 0xffff, true);
+        set_pc(j, (int)here(j), RAX);
+        call_handler(j, op);
+        d = new_detour(j, op);
+    }
+    d->only_fail = true;
+    detour_if(j, d, CC_NE);
+    j->sp_aligned &= j->where[R_SP] >= 0;
+}
+
+/* System instructions that change nothing but registers or memory. */
+static bool harmless(uint32_t insn)
+{
+    if ((insn & 0xfff00000) == 0xd5300000)              /* MRS, but not of the performance monitors */
+        return bits(insn, 15, 12) != 9;
+    switch (insn & ~31u) {
+    case 0xd51bd040: case 0xd51bd060:                   /* MSR TPIDR_EL0, TPIDRRO_EL0 */
+    case 0xd51b4200: case 0xd51b4400: case 0xd51b4420:  /* NZCV, FPCR, FPSR */
+    case 0xd5184100:                                    /* SP_EL0 */
+    case 0xd50b7420:                                    /* DC ZVA */
+        return true;
+    }
+    switch (insn) {
+    case 0xd503201f:                                    /* NOP */
+    case 0xd503233f: case 0xd503237f: case 0xd50323bf: case 0xd50323ff:     /* PACIASP, PACIBSP, AUTIASP, AUTIBSP */
+    case 0xd503241f: case 0xd503245f: case 0xd503249f: case 0xd50324df:     /* BTI */
+        return true;
+    }
+    return (insn & 0xfffff0ff) == 0xd50330bf;           /* DMB */
+}
+
+/* What an instruction means for its block. */
+enum effect { PLAIN, BRANCH, INTERPRET };
+
+static enum effect classify(uint32_t insn)
+{
+    switch (bits(insn, 28, 25)) {
+    case 0xa: case 0xb:
+        if ((insn & 0x7c000000) == 0x14000000 || (insn & 0xff000000) == 0x54000000 ||
+            (insn & 0x7e000000) == 0x34000000 || (insn & 0x7e000000) == 0x36000000 ||
+            ((insn & 0xfe000000) == 0xd6000000 && bits(insn, 24, 21) != 4 && bits(insn, 24, 21) != 5))
+            return BRANCH;
+        return harmless(insn) ? PLAIN : INTERPRET;
+    case 0xc:
+        /* A memory copy or set comes back to the same instruction after each page. */
+        return (insn & 0x3b200c00) == 0x19000400 ? INTERPRET : PLAIN;
+    case 0xe:
+        return (insn & 0x3b200c00) == 0x19000400 ? INTERPRET : PLAIN;
+    }
+    return PLAIN;
+}
+
+static void branch(struct jit *j, uint32_t insn, uint32_t op)
+{
+    int target = (int)here(j), next = target + 4, cc;
+    uint8_t *taken;
+
+    if ((insn & 0x7c000000) == 0x14000000) {            /* B, BL */
+        target += (int)sext(bits(insn, 25, 0), 26) * 4;
+        if (bit(insn, 31)) {
+            int link = def(j, 30);
+
+            rm(j, true, LOAD, link, RBX, CPU(fetch_va));
+            rm(j, true, LEA, link, link, next);
+        }
+        flush(j, 0xffff, false);
+        go_to(j, target);
+        return;
+    }
+    if ((insn & 0xff000000) == 0x54000000) {            /* B.cond */
+        flush(j, 0xffff, false);
+        cc = condition(j, bits(insn, 3, 0));
+        target += (int)sext(bits(insn, 23, 5), 19) * 4;
+    } else if ((insn & 0x7e000000) == 0x34000000) {     /* CBZ, CBNZ */
+        int h = use(j, (int)bits(insn, 4, 0));
+
+        flush(j, 0xffff, false);
+        rr(j, bit(insn, 31), TEST, h, h);
+        cc = bit(insn, 24) ? CC_NE : CC_E;
+        target += (int)sext(bits(insn, 23, 5), 19) * 4;
+    } else if ((insn & 0x7e000000) == 0x36000000) {     /* TBZ, TBNZ */
+        unsigned n = bit(insn, 31) << 5 | bits(insn, 23, 19);
+        int h = use(j, (int)bits(insn, 4, 0));
+
+        flush(j, 0xffff, false);
+        if (n < 31) {
+            opcode(j, false, 0xf7, 0, 0, h, true);      /* TEST with a constant */
+            byte(j, 0xc0 | (h & 7));
+            word(j, 1u << n);
+            cc = bit(insn, 24) ? CC_NE : CC_E;
+        } else {
+            opcode(j, true, OF | 0xba, 0, 0, h, true);  /* BT */
+            byte(j, 0xc0 | 4 << 3 | (h & 7));
+            byte(j, n);
+            cc = bit(insn, 24) ? CC_B : CC_AE;
+        }
+        target += (int)sext(bits(insn, 18, 5), 14) * 4;
+    } else if ((insn & 0xff9ffc1f) == 0xd61f0000 && bits(insn, 22, 21) != 3) {     /* BR, BLR, RET */
+        unsigned kind = bits(insn, 22, 21), rn = bits(insn, 9, 5);
+        int h = use(j, (int)rn);
+        struct detour *d;
+
+        flush(j, 0xffff, false);
+        rr(j, true, MOV, h, RAX);
+        rr(j, true, MOV, h, RCX);
+        shift_imm(j, true, SAR, RCX, 55);               /* 0 or -1, unless there is a tag */
+        alu_imm(j, true, ADD, RCX, 1);
+        alu_imm(j, true, CMP, RCX, 1);
+        d = new_detour(j, op);
+        detour_if(j, d, CC_A);
+        if (kind == 1) {
+            rm(j, true, LOAD, RCX, RBX, CPU(fetch_va));
+            rm(j, true, LEA, RCX, RCX, next);
+            rm(j, true, MOV, RCX, RBX, reg_disp(30));
+        }
+        /* PSTATE.BTYPE, as in branch_register() */
+        if (kind == 1 || (kind == 0 && (rn == 16 || rn == 17))) {
+            mov_imm(j, RDX, kind == 1 ? 2 : 1);
+        } else if (kind == 0) {
+            rm(j, false, MOVZXB, RDX, RBX, CPU(fetch_flags) + 6);
+            alu_imm(j, false, AND, RDX, 1);
+            rx(j, false, LEA, RDX, RDX, RDX, 0, 1);
+        }
+        jump_to(j, kind == 2 ? j->lookup : j->lookup_indirect);
+        /* Rarely: the handler sets the PC. */
+        d->resume = j->p;
+        memset(d->after, -1, sizeof(d->after));
+        jump_to(j, j->miss);
+        return;
+    } else {                                            /* other indirect branches */
+        struct detour *d;
+
+        flush(j, 0xffff, true);
+        set_pc(j, (int)here(j), RAX);
+        call_handler(j, op);
+        d = new_detour(j, op);
+        d->only_fail = true;
+        detour_if(j, d, CC_NE);
+        jump_to(j, j->miss);
+        return;
+    }
+    if (cc == ALWAYS || cc == NEVER) {
+        go_to(j, cc == ALWAYS ? target : next);
+        return;
+    }
+    taken = jump(j, cc);
+    go_to(j, next);
+    land(j, taken);
+    go_to(j, target);
+}
+
+/* An early exit of the block, before it has done anything. */
+static void emit_exit(struct jit *j, uint8_t *from, unsigned reason, unsigned n)
+{
+    land(j, from);
+    mov_imm(j, RAX, reason);
+    mov_imm(j, RCX, n);
+    mov_imm(j, RDX, j->offset);
+    jump_to(j, j->undo);
+}
+
+/* Go to stale if memory does not have the instructions any more. */
+static unsigned compare_code(struct jit *j, const uint32_t *insns, unsigned n, uint8_t *stale[3])
+{
+    unsigned i = 0, jumps = 0;
+
+    if (n >= 4) {
+        for (; i + 4 <= n; i += 4) {
+            memcpy(j->data, insns + i, 16);
+            vex_rm(j, 2, 1, 0x6f, 0, 0, R13, -1, (int)(j->offset + 4 * i));     /* VMOVDQU */
+            vex_abs(j, 1, 1, 0xef, i ? 0 : 1, 0, address(j->data));             /* VPXOR */
+            if (i)
+                vex_rr(j, false, 1, 1, 0xeb, 1, 1, 0);                          /* VPOR */
+            j->data += 16;
+        }
+        vex_rr(j, false, 1, 2, 0x17, 1, 0, 1);                                  /* VPTEST */
+        stale[jumps++] = jump(j, CC_NE);
+    }
+    if (i + 2 <= n) {
+        uint64_t both;
+
+        memcpy(&both, insns + i, 8);
+        mov_imm(j, RAX, both);
+        rm(j, true, CMP, RAX, R13, (int)(j->offset + 4 * i));
+        stale[jumps++] = jump(j, CC_NE);
+        i += 2;
+    }
+    if (i < n) {
+        opcode(j, false, 0x81, 0, 0, R13, false);
+        memory_operand(j, 7, R13, -1, 0, (int)(j->offset + 4 * i));
+        word(j, insns[i]);
+        stale[jumps++] = jump(j, CC_NE);
+    }
+    return jumps;
+}
+
+static uint32_t translate(struct jit *j, struct cpu *cpu, unsigned offset)
+{
+    uint32_t insns[MAX_INSNS];
+    unsigned n = 0, count, stales;
+    enum effect last = PLAIN;
+    bool vectors = false;
+    uint8_t *entry, *stale[3], *lines, *budget, *no_vectors = NULL;
+
+    j->cpu = cpu;
+    j->page = cpu->fetch_code;
+    j->offset = offset;
+    j->index = 0;
+    j->ndetours = 0;
+    j->dirty = j->pinned = 0;
+    j->flags = NONE;
+    j->sp_aligned = false;
+    memset(j->guest, -1, sizeof(j->guest));
+    memset(j->where, -1, sizeof(j->where));
+
+    while (n < MAX_INSNS && offset + 4 * n < 4096 && last == PLAIN) {
+        uint32_t insn = __atomic_load_n((const uint32_t *)(const void *)(cpu->fetch_host + offset + 4 * n),
+                                        __ATOMIC_RELAXED);
+        unsigned group = bits(insn, 28, 25);
+
+        last = classify(insn);
+        vectors |= group == 6 || group == 7 || group == 14 || group == 15;
+        insns[n++] = insn;
+    }
+    count = last == INTERPRET ? n - 1 : n;              /* those that the block runs itself */
+
+    j->p = (uint8_t *)(((uintptr_t)j->p + 15) & ~15ull);
+    j->data = (uint8_t *)(((uintptr_t)j->data + 15) & ~15ull);
+    entry = j->p;
+    rm(j, false, LOAD, RAX, RBX, CPU(lines));
+    rm(j, false, 0x3b, RAX, RBX, CPU(jit_lines));
+    lines = jump(j, CC_NE);
+    alu_mem_imm(j, false, SUB, RBX, CPU(jit_left), (int32_t)count);
+    budget = jump(j, CC_S);
+    stales = compare_code(j, insns, n, stale);
+    if (vectors) {
+        cmp_byte(j, CPU(jit_vectors), 0);
+        no_vectors = jump(j, CC_E);
+    }
+    /* A loop to its own beginning can jump there directly. */
+    j->page->block[offset / 4] = address(entry);
+
+    for (; j->index < n; j->index++) {
+        uint32_t insn = insns[j->index];
+        unsigned group = bits(insn, 28, 25);
+        struct fast_op *op;
+        bool done = false;
+
+        j->pinned = 0;
+        if (j->index == count) {
+            flush(j, 0xffff, true);
+            set_pc(j, (int)here(j), RAX);
+            jump_to(j, j->leave_step);
+            break;
+        }
+        if (insn == 0xd503201f || (insn & 0xffffff3f) == 0xd503241f || (insn & 0xffc00000) == 0xf9800000)
+            continue;                                   /* NOP, BTI, PRFM */
+        op = (struct fast_op *)(void *)j->data;
+        fast_decode(op, insn);
+        if (last == BRANCH && j->index == n - 1) {
+            j->data += sizeof(*op);
+            branch(j, insn, address(op));
+            break;
+        }
+        switch (group) {
+        case 8: case 9: done = dp_imm(j, insn, op); break;
+        case 5: case 13: done = dp_reg(j, insn); break;
+        case 4: case 6: case 12: case 14: done = load_store(j, insn, address(op)); break;
+        case 7: case 15: done = vector(j, insn); break;
+        }
+        if (!done)
+            call_interpreter(j, insn, address(op));
+        j->data += sizeof(*op);
+    }
+    if (last == PLAIN) {
+        flush(j, 0xffff, true);
+        go_to(j, (int)(offset + 4 * n));
+    }
+
+    for (unsigned i = 0; i < j->ndetours; i++)
+        emit_detour(j, &j->detours[i], count);
+    emit_exit(j, lines, JIT_AGAIN, 0);
+    emit_exit(j, budget, JIT_BUDGET, count);
+    if (no_vectors)
+        emit_exit(j, no_vectors, JIT_STEP, count);
+    for (unsigned i = 0; i < stales; i++)
+        land(j, stale[i]);
+    mov_imm(j, RCX, count);
+    mov_imm(j, RSI, address(entry));
+    set_pc(j, (int)offset, RAX);
+    jump_to(j, j->stale);
+    return address(entry);
+}
+
+/* ---- Finding blocks; called by translated code ---- */
+
+static void throw_away(struct jit *j)
+{
+    j->p = j->start;
+    j->data = j->base + CODE_SIZE;
+    j->npages = 0;
+    j->generation++;
+    memset(j->hash, 0, sizeof(j->hash));
+    for (unsigned c = 0; c < j->ncpus; c++) {
+        struct cpu *cpu = j->cpus[c];
+
+        for (unsigned i = 0; i < NUM_IDX; i++)
+            for (unsigned k = 0; k < TLB_SIZE; k++)
+                cpu->tlb[i][k].code = NULL;
+        cpu->fetch_va = TLB_INVALID;
+    }
+}
+
+struct jit_page *jit_page(struct jit *j, const uint8_t *host)
+{
+    uintptr_t n = (uintptr_t)host >> 12;
+    struct jit_page **bucket = &j->hash[(n ^ n >> 12) % HASH_SIZE], *p;
+
+    for (p = *bucket; p; p = p->next)
+        if (p->host == host)
+            return p;
+    if (j->npages == MAX_PAGES)
+        throw_away(j);
+    p = &j->pages[j->npages++];
+    memset(p->block, 0, sizeof(p->block));
+    p->host = host;
+    p->ops = fast_page(host);
+    p->next = *bucket;
+    *bucket = p;
+    return p;
+}
+
+/* The translation for the PC. If there cannot be one, the way out. */
+static uint32_t find_block(struct cpu *cpu)
+{
+    struct jit *j = cpu->jit;
+    unsigned offset = cpu->pc & 0xffc;
+
+    /* The interpreter takes the exceptions. */
+    if ((cpu->pc & ~0xffcull) != cpu->fetch_va && !cpu_fetch_page(cpu))
+        return address(j->leave_step);
+    if (cpu->btype) {
+        uint32_t insn;
+
+        memcpy(&insn, cpu->fetch_host + offset, 4);
+        if (fetch_guarded(cpu) && !cpu_valid_landing(cpu, insn, cpu->btype))
+            return address(j->leave_step);
+        cpu->landing_btype = cpu->btype;
+        cpu->landing_left = cpu->jit_left;
+        cpu->btype = 0;
+    }
+    if (cpu->fetch_code->block[offset / 4])
+        return cpu->fetch_code->block[offset / 4];
+    if (j->p + BLOCK_ROOM > j->base + CODE_SIZE || j->data + BLOCK_ROOM > j->base + CODE_SIZE + DATA_SIZE) {
+        throw_away(j);
+        if (!cpu_fetch_page(cpu))
+            return address(j->leave_step);
+    }
+    return translate(j, cpu, offset);
+}
+
+/* The same for a jump in translated code, which will go there directly from now on. */
+static uint32_t link_block(struct cpu *cpu, uint8_t *site)
+{
+    unsigned generation = cpu->jit->generation;
+    uint32_t block = find_block(cpu);
+
+    if (generation == cpu->jit->generation && block != address(cpu->jit->leave_step))
+        set_target(site, (const uint8_t *)(uintptr_t)block);
+    return block;
+}
+
+/* The code has changed. Jumps to the old translation have to end up at the new one. */
+static uint32_t replace_block(struct cpu *cpu, uint8_t *old)
+{
+    struct jit *j = cpu->jit;
+    unsigned generation = j->generation;
+    uint32_t *block = &cpu->fetch_code->block[cpu->pc / 4 % 1024], new;
+
+    if (*block == address(old))
+        *block = 0;
+    new = find_block(cpu);
+    if (generation == j->generation && new != address(j->leave_step)) {
+        old[0] = 0xe9;
+        set_target(old + 1, (const uint8_t *)(uintptr_t)new);
+    }
+    return new;
+}
+
+/* ---- Setting up ---- */
+
+/* Go to the address in RAX; after an indirect branch, with its BTYPE in EDX. */
+static void emit_lookup(struct jit *j, bool indirect)
+{
+    uint8_t *same, *miss[8], *fine[4], *type3;
+    unsigned nmiss = 0, nfine = 0;
+
+    rm(j, true, MOV, RAX, RBX, CPU(pc));
+    if (indirect)
+        rm(j, false, MOV, RDX, RBX, CPU(btype));
+    rr(j, true, MOV, RAX, RCX);
+    alu_imm(j, true, AND, RCX, ~0xffc);                 /* a misaligned one will not match */
+    rm(j, true, LOAD, RSI, RBX, CPU(fetch_code));
+    rm(j, true, CMP, RCX, RBX, CPU(fetch_va));
+    same = jump(j, CC_E);
+    rr(j, false, MOV, RAX, RDX);
+    shift_imm(j, false, SHR, RDX, 6);
+    alu_imm(j, false, AND, RDX, (TLB_SIZE - 1) << 6);
+    rx(j, true, CMP, RCX, R12, RDX, 0, TLB(tag_x));
+    miss[nmiss++] = jump(j, CC_NE);
+    rx(j, true, LOAD, RSI, R12, RDX, 0, TLB(code));
+    rr(j, true, TEST, RSI, RSI);
+    miss[nmiss++] = jump(j, CC_E);
+    /* As cpu_fetch_page() does. */
+    rm(j, true, MOV, RCX, RBX, CPU(fetch_va));
+    rm(j, true, MOV, RSI, RBX, CPU(fetch_code));
+    rx(j, true, LOAD, R13, R12, RDX, 0, TLB(host));
+    rm(j, true, MOV, R13, RBX, CPU(fetch_host));
+    rx(j, true, LOAD, RDX, R12, RDX, 0, TLB(page) + 8);
+    rm(j, true, MOV, RDX, RBX, CPU(fetch_flags));
+    rm(j, true, LOAD, RDX, RSI, (int)offsetof(struct jit_page, ops));
+    rm(j, true, MOV, RDX, RBX, CPU(fetch_ops));
+    land(j, same);
+    alu_imm(j, false, AND, RAX, 0xffc);
+    if (indirect) {
+        rm(j, false, LOAD, RDX, RBX, CPU(btype));
+        rm(j, false, MOVZXB, RCX, RBX, CPU(fetch_flags) + 6);
+        alu_imm(j, false, AND, RCX, 1);
+        fine[nfine++] = jump(j, CC_E);
+        /* The most frequent of cpu_valid_landing(). */
+        rx(j, false, LOAD, RCX, R13, RAX, 0, 0);
+        alu_imm(j, false, CMP, RDX, 3);
+        type3 = jump(j, CC_E);
+        alu_imm(j, false, CMP, RCX, (int32_t)0xd503245f);
+        fine[nfine++] = jump(j, CC_E);
+        alu_imm(j, false, CMP, RCX, (int32_t)0xd503233f);
+        fine[nfine++] = jump(j, CC_E);
+        miss[nmiss++] = jump(j, ALWAYS);
+        land(j, type3);
+        alu_imm(j, false, CMP, RCX, (int32_t)0xd503249f);
+        miss[nmiss++] = jump(j, CC_NE);
+        while (nfine)
+            land(j, fine[--nfine]);
+    }
+    rx(j, false, LOAD, RAX, RSI, RAX, 0, 0);
+    rr(j, false, TEST, RAX, RAX);
+    miss[nmiss++] = jump(j, CC_E);
+    if (indirect) {
+        rm(j, false, MOV, RDX, RBX, CPU(landing_btype));
+        rm(j, false, LOAD, RDX, RBX, CPU(jit_left));
+        rm(j, false, MOV, RDX, RBX, CPU(landing_left));
+        mov_imm(j, RDX, 0);
+        rm(j, false, MOV, RDX, RBX, CPU(btype));
+    }
+    byte(j, 0xff);
+    byte(j, 0xe0);                                      /* JMP RAX */
+    while (nmiss)
+        land(j, miss[--nmiss]);
+    jump_to(j, j->miss);
+}
+
+/* The parts that all blocks share. */
+static void emit_shared(struct jit *j)
+{
+    static const int saved[] = { RBX, RBP, R12, R13, R14, R15 };
+    uint8_t *miss;
+
+    /* enter(cpu, tlb, block) */
+    j->enter = j->p;
+    for (int i = 0; i < 6; i++) {
+        if (saved[i] >= 8)
+            byte(j, 0x41);
+        byte(j, 0x50 | (saved[i] & 7));
+    }
+    alu_imm(j, true, SUB, RSP, 8);
+    rr(j, true, MOV, RDI, RBX);
+    rr(j, true, MOV, RSI, R12);
+    rm(j, true, LOAD, R13, RBX, CPU(fetch_host));
+    byte(j, 0xff);
+    byte(j, 0xe2);                                      /* JMP RDX */
+
+    j->leave_step = j->p;
+    mov_imm(j, RAX, JIT_STEP);
+    j->leave = j->p;
+    alu_imm(j, true, ADD, RSP, 8);
+    for (int i = 5; i >= 0; i--) {
+        if (saved[i] >= 8)
+            byte(j, 0x41);
+        byte(j, 0x58 | (saved[i] & 7));
+    }
+    byte(j, 0xc3);
+
+    /* An instruction failed with EAX; ECX behind it did not run. */
+    j->fault = j->p;
+    rm(j, false, ADD, RCX, RBX, CPU(jit_left));
+    jump_to(j, j->leave);
+
+    /* The block at offset EDX did not start: leave with EAX. */
+    j->undo = j->p;
+    rm(j, false, ADD, RCX, RBX, CPU(jit_left));
+    rm(j, true, ADD | 2, RDX, RBX, CPU(fetch_va));
+    rm(j, true, MOV, RDX, RBX, CPU(pc));
+    jump_to(j, j->leave);
+
+    /* Go to the block for the PC, wherever it is. */
+    j->miss = j->p;
+    rr(j, true, MOV, RBX, RDI);
+    call(j, (uintptr_t)find_block);
+    miss = j->p;
+    rr(j, false, MOV, RAX, RAX);                        /* clear the upper half */
+    rm(j, true, LOAD, R13, RBX, CPU(fetch_host));
+    byte(j, 0xff);
+    byte(j, 0xe0);                                      /* JMP RAX */
+
+    j->link = j->p;
+    rr(j, true, MOV, RBX, RDI);
+    call(j, (uintptr_t)link_block);
+    jump_to(j, miss);
+
+    j->stale = j->p;
+    rm(j, false, ADD, RCX, RBX, CPU(jit_left));
+    rr(j, true, MOV, RBX, RDI);
+    call(j, (uintptr_t)replace_block);
+    jump_to(j, miss);
+
+    j->lookup = j->p;
+    emit_lookup(j, false);
+    j->lookup_indirect = j->p;
+    emit_lookup(j, true);
+}
+
+struct jit *jit_new(void)
+{
+    struct jit *j;
+
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("bmi2") || !__builtin_cpu_supports("lzcnt"))
+        return NULL;
+    j = calloc(1, sizeof(*j));
+    if (!j)
+        return NULL;
+    /* Low addresses, so that they fit into the constants of instructions. */
+    j->base = mmap(NULL, CODE_SIZE + DATA_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT | MAP_NORESERVE, -1, 0);
+    j->pages = mmap(NULL, MAX_PAGES * sizeof(*j->pages), PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (j->base == MAP_FAILED || j->pages == MAP_FAILED) {
+        jit_free(j);
+        return NULL;
+    }
+    j->p = j->base;
+    j->data = j->base + CODE_SIZE;
+    emit_shared(j);
+    j->start = j->p;
+    return j;
+}
+
+void jit_free(struct jit *j)
+{
+    if (!j)
+        return;
+    if (j->base != MAP_FAILED)
+        munmap(j->base, CODE_SIZE + DATA_SIZE);
+    if (j->pages != MAP_FAILED)
+        munmap(j->pages, MAX_PAGES * sizeof(*j->pages));
+    free(j);
+}
+
+void jit_add(struct jit *j, struct cpu *cpu)
+{
+    j->cpus[j->ncpus++] = cpu;
+    cpu->jit = j;
+    cpu->fetch_va = TLB_INVALID;            /* there is no fetch_code yet */
+}
+
+unsigned jit_run(struct cpu *cpu)
+{
+    struct jit *j = cpu->jit;
+    uint32_t block = find_block(cpu);
+    unsigned (*enter)(struct cpu *, struct tlb_entry *, uintptr_t);
+
+    if (block == address(j->leave_step))
+        return JIT_STEP;
+    memcpy(&enter, &j->enter, sizeof(enter));
+    cpu->jit_vectors = vectors_ready(cpu) && !(cpu->sctlr[cpu->el ? cpu->el : 1] >> 1 & 1);
+    return enter(cpu, cpu->tlb[cpu->idx], block);
+}
+
+#endif

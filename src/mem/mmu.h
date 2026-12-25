@@ -79,7 +79,7 @@ static inline bool mem_load(struct cpu *cpu, uint64_t va, unsigned size, void *o
     struct tlb_entry *e = &cpu->tlb[idx][(va >> 12) & (TLB_SIZE - 1)];
     unsigned off = va & PAGE_MASK_4K;
 
-    if (e->tag_r == (va & ~PAGE_MASK_4K) && e->host && !(va & (size - 1))) {
+    if (e->tag_r == (va & ~PAGE_MASK_4K) && !(va & (size - 1))) {
         copy_from_ram(out, e->host + off, size);
         return true;
     }
@@ -92,7 +92,7 @@ static inline bool mem_store(struct cpu *cpu, uint64_t va, unsigned size, const 
     struct tlb_entry *e = &cpu->tlb[idx][(va >> 12) & (TLB_SIZE - 1)];
     unsigned off = va & PAGE_MASK_4K;
 
-    if (e->tag_w == (va & ~PAGE_MASK_4K) && e->host && !(va & (size - 1))) {
+    if (e->tag_w == (va & ~PAGE_MASK_4K) && !(va & (size - 1))) {
         copy_to_ram(e->host + off, in, size);
         return true;
     }

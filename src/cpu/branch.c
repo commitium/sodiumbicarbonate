@@ -76,7 +76,7 @@ static void branch_register(struct cpu *cpu, uint32_t insn, uint64_t target)
         cpu->btype = 2;
     } else if (op == 0) {
         /* Linkers put veneers behind X16 and X17, so those may enter functions. */
-        cpu->btype = rn == 16 || rn == 17 || !cpu->fetch_guarded ? 1 : 3;
+        cpu->btype = rn == 16 || rn == 17 || !fetch_guarded(cpu) ? 1 : 3;
     }
     cpu->pc = mmu_branch_target(cpu, target);
 }
