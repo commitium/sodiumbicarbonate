@@ -12,10 +12,12 @@ This does the work of Cuttlefish's launcher and boot loader: a partition table, 
 the settings that Android expects from a boot loader.
 """
 import argparse
+import mmap
 import os
 import shutil
 import struct
 import subprocess
+import sys
 import uuid
 import zlib
 
@@ -80,6 +82,13 @@ BOOTCONFIG = {
         "com.google.emulated.camera.provider.hal",
 }
 
+# Android's init reads these from the ramdisk if the phone is unlocked and the other file is there.
+# Compiling all shaders that might be needed before the first picture takes many minutes here.
+PROPERTIES = {
+    "force_debuggable": b"",
+    "adb_debug.prop": b"service.sf.prime_shader_cache=0\n",
+}
+
 # What to add for the Pixel 11's device tree. This kernel uses a device after freeing it
 # when it finds the circular dependencies there, unless told not to enforce them. The
 # driver has to be there before the hypervisor (pKVM) closes itself off.
@@ -123,6 +132,17 @@ def bootconfig(text):
     return data + struct.pack("<2I", len(data), sum(data) & 0xffffffff) + b"#BOOTCONFIG\n"
 
 
+def archive(files):
+    """A ramdisk (cpio) with these files. The kernel accepts several in a row."""
+    data = b""
+    for i, (name, content) in enumerate([*files.items(), ("TRAILER!!!", b"")]):
+        fields = [i + 1, 0o100644, 0, 0, 1, 0, len(content), 0, 0, 0, 0, len(name) + 1, 0]
+        data += b"070701" + b"".join(b"%08x" % n for n in fields) + name.encode() + b"\0"
+        data += b"\0" * (-len(data) % 4) + content
+        data += b"\0" * (-len(data) % 4)
+    return data
+
+
 def write_disk(path, partitions):
     """A disk with a GUID partition table. partitions: (name, file or None, size)"""
     entries, extents, at = b"", [], 2048
@@ -158,6 +178,21 @@ def write_disk(path, partitions):
                         offset += len(block)
 
 
+# These need a driver of the phone, and Android restarts when an app keeps failing.
+UNUSABLE = ["PixelDisplayService"]
+
+
+def hide_apps(path, names):
+    """Android ignores an app whose .apk has another name. Works on any file with the partitions in it."""
+    with open(path, "r+b") as f, mmap.mmap(f.fileno(), 0) as image:
+        for name in names:
+            old, at, n = name.encode() + b".apk", 0, 0
+            while (at := image.find(old, at)) >= 0:
+                image[at:at + len(old)] = name.encode() + b".off"
+                n += 1
+            print(f"{name}: hidden in {n} place(s)", file=sys.stderr)
+
+
 def other_system(raw, directory, scratch):
     """A super partition with the vendor's part of this one and the system of another phone."""
     ours = ["vendor", "vendor_dlkm", "odm", "odm_dlkm", "system_dlkm"]
@@ -175,6 +210,7 @@ def other_system(raw, directory, scratch):
         command += [f"--partition={n}_a:readonly:{sizes[n]}:phone_a", f"--image={n}_a={f}"]
         command.append(f"--partition={n}_b:readonly:0:phone_a")
     subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    hide_apps(raw, UNUSABLE)
     return raw
 
 
@@ -217,6 +253,7 @@ def main():
     lines = [l for l in settings.replace("\0", "").splitlines() if l.split("=")[0] not in config]
     lines += [f"{k}={v}" for k, v in config.items()]
     with open(os.path.join(args.output, "ramdisk.img"), "wb") as f:
+        f.write(archive(PROPERTIES))
         f.write(vendor + generic + b"\0" * (-(len(vendor) + len(generic)) % 4))
         f.write(bootconfig("\n".join(lines) + "\n"))
 

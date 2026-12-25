@@ -506,6 +506,12 @@ static void emit_detour(struct jit *j, const struct detour *d, unsigned n)
     if (d->only_fail)
         return;
     land(j, ok);
+    /* A device may have raised an interrupt, which then comes before the next instruction. */
+    mov_imm(j, RCX, n - 1 - d->index);
+    rm(j, false, LOAD, RDX, RBX, CPU(lines));
+    rm(j, false, 0x3b, RDX, RBX, CPU(jit_lines));
+    mov_imm(j, RAX, JIT_AGAIN);
+    set_target(jump(j, CC_NE), j->fault);
     for (int h = 0; h < 16; h++)
         if (d->after[h] >= 0 && d->after[h] != R_UNUSED)
             rm(j, true, LOAD, h, RBX, reg_disp(d->after[h]));
