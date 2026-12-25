@@ -401,8 +401,6 @@ static bool translate(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_id
         w->attr = w2.attr;
         w->tagged &= w2.attr == 0xff;
         w->share = w2.share;
-        if (w2.lg_size < w->lg_size)
-            w->lg_size = w2.lg_size;
         w->global = false;
     }
     return true;
@@ -464,20 +462,68 @@ static void retag(uint64_t *tag, uint64_t page)
         *tag = page | (*tag & (TLB_CHECKED | TLB_DEVICE));
 }
 
+static bool allows(const struct tlb_entry *e, uint64_t page, enum access acc, bool unaligned)
+{
+    return e->page == page && (e->normal || !unaligned) &&
+           (acc == ACC_READ ? e->tag_r : acc == ACC_WRITE ? e->tag_w : e->tag_x) != TLB_INVALID;
+}
+
+/* The inline lookups expect the page as it was last addressed, perhaps with another top byte. */
+static void set_addressed(struct tlb_entry *e, uint64_t addressed)
+{
+    retag(&e->tag_r, addressed);
+    retag(&e->tag_w, addressed);
+    retag(&e->tag_x, addressed);
+    e->addend = (uintptr_t)e->host - addressed;
+}
+
+static uint16_t current_asid(const struct cpu *cpu)
+{
+    uint64_t tcr = cpu->tcr[1], ttbr = tcr >> 22 & 1 ? cpu->ttbr1[1] : cpu->ttbr0[1];
+
+    return (uint16_t)(ttbr >> 48 & (tcr >> 36 & 1 ? 0xffff : 0xff));
+}
+
+static struct tlb2_entry *tlb2_set(struct cpu *cpu, uint64_t page, enum mmu_idx idx)
+{
+    return cpu->tlb2[((page >> 12) + (unsigned)idx * 341) % TLB2_SETS];
+}
+
+static unsigned *generation_of(struct cpu *cpu, const struct tlb_entry *e)
+{
+    return &cpu->tlb2_generation[e->global + 2 * (e->lg_size > 12)];
+}
+
+static struct tlb2_entry *tlb2_find(struct cpu *cpu, uint64_t page, enum mmu_idx idx, uint16_t asid)
+{
+    struct tlb2_entry *set = tlb2_set(cpu, page, idx);
+
+    for (unsigned i = 0; i < TLB2_WAYS; i++)
+        if (set[i].e.page == page && set[i].idx == idx && set[i].generation == *generation_of(cpu, &set[i].e) &&
+            (set[i].e.global || set[i].asid == asid))
+            return &set[i];
+    return NULL;
+}
+
 static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
                                 enum mmu_idx idx, bool unaligned)
 {
     uint64_t page = canonical(cpu, va, idx) & ~PAGE_MASK_4K, addressed = va & ~PAGE_MASK_4K;
     struct tlb_entry *e = &cpu->tlb[idx][(va >> 12) & (TLB_SIZE - 1)];
     struct walk w = { .unaligned = unaligned };
+    uint16_t asid = current_asid(cpu);
+    struct tlb2_entry *second;
 
-    if (e->page == page && (e->normal || !unaligned) &&
-        (acc == ACC_READ ? e->tag_r : acc == ACC_WRITE ? e->tag_w : e->tag_x) != TLB_INVALID) {
-        /* Perhaps with another top byte: the inline lookups will expect it from now on. */
-        retag(&e->tag_r, addressed);
-        retag(&e->tag_w, addressed);
-        retag(&e->tag_x, addressed);
-        e->addend = (uintptr_t)e->host - addressed;
+    if (allows(e, page, acc, unaligned)) {
+        set_addressed(e, addressed);
+        return e;
+    }
+    second = tlb2_find(cpu, page, idx, asid);
+    if (second && allows(&second->e, page, acc, unaligned)) {
+        *e = second->e;
+        set_addressed(e, addressed);
+        if (e->lg_size > 12)
+            cpu->tlb_large[va >> 55 & 1] = true;
         return e;
     }
     if (!translate(cpu, va, acc, idx, &w))
@@ -514,9 +560,13 @@ static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
     e->normal = w.normal;
     e->global = w.global;
     e->guarded = w.guarded;
-    e->large = w.lg_size > 12;
-    if (e->large)
-        cpu->tlb_large[va >> 55 & 1] = true;
+    e->lg_size = w.lg_size & 63;
+    if (e->lg_size > 12)
+        cpu->tlb_large[va >> 55 & 1] = cpu->tlb2_large[va >> 55 & 1] = true;
+    if (!second)
+        second = &tlb2_set(cpu, page, idx)[cpu->tlb2_next++ % TLB2_WAYS];
+    *second = (struct tlb2_entry){ .e = *e, .idx = (uint8_t)idx, .asid = asid,
+                                   .generation = *generation_of(cpu, e) };
     return e;
 }
 
@@ -535,11 +585,13 @@ void mmu_flush(struct cpu *cpu)
     for (unsigned i = 0; i < NUM_IDX; i++)
         for (unsigned j = 0; j < TLB_SIZE; j++)
             drop(&cpu->tlb[i][j]);
-    cpu->tlb_large[0] = cpu->tlb_large[1] = false;
+    cpu->tlb_large[0] = cpu->tlb_large[1] = cpu->tlb2_large[0] = cpu->tlb2_large[1] = false;
+    for (unsigned i = 0; i < 4; i++)
+        cpu->tlb2_generation[i]++;
     cpu->fetch_va = TLB_INVALID;
 }
 
-void mmu_flush_nonglobal(struct cpu *cpu)
+void mmu_switch_space(struct cpu *cpu)
 {
     for (unsigned i = 0; i <= IDX_EL1_PAN; i++)
         for (unsigned j = 0; j < TLB_SIZE; j++)
@@ -548,16 +600,65 @@ void mmu_flush_nonglobal(struct cpu *cpu)
     cpu->fetch_va = TLB_INVALID;
 }
 
-void mmu_flush_va(struct cpu *cpu, uint64_t va)
+/* Is any of these pages in the entry's block? */
+static bool overlaps(const struct tlb_entry *e, uint64_t va, unsigned pages)
 {
-    /* A block mapping may be cached as many 4K entries. */
-    if (cpu->tlb_large[va >> 55 & 1]) {
-        mmu_flush(cpu);
+    uint64_t block = (e->page & ones(56)) >> e->lg_size;
+
+    va &= ones(56);
+    return block >= va >> e->lg_size && block <= (va + 4096ull * pages - 1) >> e->lg_size;
+}
+
+void mmu_flush_request(struct cpu *cpu, uint64_t request)
+{
+    unsigned pages = request & PAGE_MASK_4K, half = request >> 55 & 1;
+    uint64_t va = request & ~PAGE_MASK_4K;
+    bool scan = cpu->tlb_large[half] || pages >= TLB_SIZE;      /* a block may be there as many pages */
+
+    if (request == FLUSH_NONGLOBAL) {
+        mmu_switch_space(cpu);
+        cpu->tlb2_generation[0]++;
+        cpu->tlb2_generation[2]++;
+        return;
+    }
+    cpu->fetch_va = TLB_INVALID;
+    if (scan)
+        cpu->tlb_large[half] = false;
+    for (unsigned i = 0; i < NUM_IDX; i++) {
+        if (scan) {
+            for (unsigned j = 0; j < TLB_SIZE; j++) {
+                struct tlb_entry *e = &cpu->tlb[i][j];
+
+                if (e->page == TLB_INVALID)
+                    continue;
+                if (overlaps(e, va, pages))
+                    drop(e);
+                else if (e->lg_size > 12 && (e->page >> 55 & 1) == half)
+                    cpu->tlb_large[half] = true;
+            }
+        } else {
+            for (unsigned j = 0; j < pages; j++)
+                drop(&cpu->tlb[i][((va >> 12) + j) & (TLB_SIZE - 1)]);
+        }
+    }
+    if (cpu->tlb2_large[half] || pages > 256) {
+        cpu->tlb2_generation[2]++;
+        cpu->tlb2_generation[3]++;
+        cpu->tlb2_large[0] = cpu->tlb2_large[1] = false;
+    }
+    if (pages > 256) {
+        cpu->tlb2_generation[0]++;
+        cpu->tlb2_generation[1]++;
         return;
     }
     for (unsigned i = 0; i < NUM_IDX; i++)
-        drop(&cpu->tlb[i][(va >> 12) & (TLB_SIZE - 1)]);
-    cpu->fetch_va = TLB_INVALID;
+        for (unsigned j = 0; j < pages; j++) {
+            struct tlb2_entry *set = tlb2_set(cpu, va + 4096ull * j, i);
+
+            for (unsigned k = 0; k < TLB2_WAYS; k++)
+                if (!((set[k].e.page ^ (va + 4096ull * j)) & ones(56)))
+                    set[k].e.page = TLB_INVALID;
+        }
 }
 
 void mmu_serve_flush(struct cpu *cpu)
@@ -567,7 +668,7 @@ void mmu_serve_flush(struct cpu *cpu)
         mmu_flush(cpu);
     else
         for (unsigned i = 0; i < cpu->nflush; i++)
-            mmu_flush_va(cpu, cpu->flush[i]);
+            mmu_flush_request(cpu, cpu->flush[i]);
     cpu->nflush = 0;
     cpu_set_line(cpu, LINE_FLUSH, false);       /* last: the others wait for this */
     pthread_spin_unlock(&cpu->flush_lock);

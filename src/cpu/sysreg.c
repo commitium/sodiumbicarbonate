@@ -311,9 +311,14 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
     struct timer t;
 
     if (p) {
-        if (*p == v)
+        uint64_t changed = *p ^ v;
+
+        if (!changed)
             return true;
         *p = v;
+        /* The kernel turns keys for pointer authentication on and off for each task. */
+        if (p == &cpu->sctlr[1] && !(changed & ~(1ull << 31 | 1ull << 30 | 1ull << 27 | 1ull << 13)))
+            return true;
         if (p == &cpu->hcr) {
             cpu_set_line(cpu, LINE_VF, v & HCR_VF);
             cpu_set_line(cpu, LINE_VI, v & HCR_VI);
@@ -321,7 +326,7 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
         }
         /* Changing the EL1 table base or ASID leaves global entries valid. */
         if (key == SR(3, 0, 2, 0, 0) || key == SR(3, 0, 2, 0, 1))
-            mmu_flush_nonglobal(cpu);
+            mmu_switch_space(cpu);
         else
             mmu_flush(cpu);
         return true;
@@ -612,11 +617,11 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
 }
 
 /* With threads, only a core's own one touches its TLB. */
-static void ask_for_flush(struct cpu *cpu, struct cpu *other, bool by_va, uint64_t va)
+static void ask_for_flush(struct cpu *cpu, struct cpu *other, bool all, uint64_t request)
 {
     pthread_spin_lock(&other->flush_lock);
-    if (by_va && other->nflush < FLUSH_MAX)
-        other->flush[other->nflush++] = va;
+    if (!all && other->nflush < FLUSH_MAX)
+        other->flush[other->nflush++] = request;
     else
         other->nflush = FLUSH_MAX + 1;
     cpu_set_line(other, LINE_FLUSH, true);
@@ -647,23 +652,36 @@ static void wait_for_flush(struct cpu *cpu)
 
 static void tlb_invalidate(struct cpu *cpu, unsigned key, uint64_t arg)
 {
-    unsigned crm = key >> 3 & 15, op2 = key & 7;
-    bool by_va = (crm == 1 || crm == 3 || crm == 7) && (op2 & 1);
-    bool broadcast = crm != 7 && crm != 6;
-    uint64_t va = (uint64_t)sext(arg << 12, 56);
+    unsigned op1 = key >> 11 & 7, crm = key >> 3 & 15, op2 = key & 7;
+    bool page = (crm == 1 || crm == 3 || crm == 7) && (op2 & 1);
+    bool range = (crm == 2 || crm == 5 || crm == 6) && (op2 & 1);
+    bool broadcast = crm != 7 && crm != 6, all = false;
+    uint64_t request = 0;
 
     /* Invalidating more than asked is always allowed. */
+    if (page) {
+        request = (uint64_t)sext(arg << 12, 56) + 1;
+    } else if (range && bits((uint32_t)(arg >> 46), 1, 0) == 1) {       /* with 4K pages */
+        uint64_t pages = ((arg >> 39 & 31) + 1) << (5 * (arg >> 44 & 3) + 1);
+
+        request = (uint64_t)sext(arg << 12, 49) + pages;
+        all = pages > 4095;
+    } else if (op1 == 0 && op2 == 2 && (crm == 1 || crm == 3 || crm == 7)) {
+        request = FLUSH_NONGLOBAL;                              /* by ASID */
+    } else {
+        all = true;
+    }
     for (unsigned i = 0; i < cpu->m->ncpus; i++) {
         struct cpu *c = &cpu->m->cpus[i];
 
         if (c != cpu && !broadcast)
             continue;
         if (c != cpu && cpu->m->threaded)
-            ask_for_flush(cpu, c, by_va, va);
-        else if (by_va)
-            mmu_flush_va(c, va);
-        else
+            ask_for_flush(cpu, c, all, request);
+        else if (all)
             mmu_flush(c);
+        else
+            mmu_flush_request(c, request);
     }
 }
 

@@ -74,10 +74,23 @@ struct tlb_entry {
     bool guarded : 1;               /* BTI applies to code in this page */
     bool normal : 1;                /* unaligned accesses allowed */
     bool global : 1;
-    bool large : 1;                 /* came from a block mapping */
     bool tagged : 1;                /* the memory has allocation tags */
+    unsigned lg_size : 6;           /* of the mapping: 12, or more for a block */
 };
 _Static_assert(sizeof(struct tlb_entry) == 64, "jit.c relies on this");
+
+/*
+ * The second level, which keeps the entries of several address spaces. An entry is valid
+ * if it is of the current generation of its kind, so that all of a kind can go at once.
+ */
+#define TLB2_SETS 1024
+#define TLB2_WAYS 4
+struct tlb2_entry {
+    struct tlb_entry e;
+    unsigned generation;
+    uint16_t asid;                  /* unless the entry is global */
+    uint8_t idx;
+};
 
 struct pauth_key {
     uint64_t lo, hi;
@@ -192,7 +205,10 @@ struct cpu {
     unsigned excl_size;
 
     struct tlb_entry tlb[NUM_IDX][TLB_SIZE];
-    bool tlb_large[2];      /* block mappings cached in the low / high VA half */
+    bool tlb_large[2];      /* block mappings cached in the low / high VA half, */
+    bool tlb2_large[2];     /* and in the second level */
+    unsigned tlb2_generation[4], tlb2_next;     /* + 1 for global entries, + 2 for blocks */
+    struct tlb2_entry tlb2[TLB2_SETS][TLB2_WAYS];
 
     struct mem_fault fault;
     struct trap trap;
@@ -210,7 +226,8 @@ struct cpu {
     pthread_cond_t wake;
     uint64_t clock;             /* guest time that this core has got to */
     pthread_spinlock_t flush_lock;
-    unsigned nflush;            /* addresses to drop from the TLB, or more than fit: everything */
+    /* What to drop from the TLB: see mmu_flush_request(). More than fit is everything. */
+    unsigned nflush;
     uint64_t flush[FLUSH_MAX];
 };
 

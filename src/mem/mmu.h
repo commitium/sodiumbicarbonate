@@ -15,8 +15,14 @@ enum access { ACC_READ, ACC_WRITE, ACC_FETCH };
 struct tlb_entry *mmu_lookup(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_idx idx);
 
 void mmu_flush(struct cpu *cpu);
-void mmu_flush_nonglobal(struct cpu *cpu);
-void mmu_flush_va(struct cpu *cpu, uint64_t va);
+/* After a change of the EL1 translation table or address space: the second level stays. */
+void mmu_switch_space(struct cpu *cpu);
+/*
+ * Part of the TLB: an address, page-aligned, plus the number of pages from there, up to
+ * 4095. FLUSH_NONGLOBAL is all that belongs to an address space.
+ */
+#define FLUSH_NONGLOBAL 0ull
+void mmu_flush_request(struct cpu *cpu, uint64_t request);
 
 /* Handle what other cores asked for with LINE_FLUSH. */
 void mmu_serve_flush(struct cpu *cpu);
