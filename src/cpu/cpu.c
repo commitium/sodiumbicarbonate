@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "cpu/fast.h"
 #include "cpu/internal.h"
 #include "cpu/simd.h"
 #include "mem/mmu.h"
@@ -392,25 +393,24 @@ enum step_result cpu_decode_exec(struct cpu *cpu, uint32_t insn)
     }
 }
 
-static bool fetch(struct cpu *cpu, uint32_t *insn)
+/* Make the PC's page the fetch window. */
+static bool fetch_page(struct cpu *cpu)
 {
     struct tlb_entry *e;
 
-    if ((cpu->pc & ~0xfffull) != cpu->fetch_va || (cpu->pc & 3)) {
-        if (cpu->pc & 3)
-            return false;
-        e = mmu_lookup(cpu, cpu->pc, ACC_FETCH, cpu->idx);
-        if (!e)
-            return false;
-        if (!e->host) {
-            cpu->fault = (struct mem_fault){ .va = cpu->pc, .fsc = FSC_EXTERNAL, .fetch = true };
-            return false;
-        }
-        cpu->fetch_va = cpu->pc & ~0xfffull;
-        cpu->fetch_host = e->host;
-        cpu->fetch_guarded = e->guarded;
+    if (cpu->pc & 3)
+        return false;
+    e = mmu_lookup(cpu, cpu->pc, ACC_FETCH, cpu->idx);
+    if (!e)
+        return false;
+    if (!e->host) {
+        cpu->fault = (struct mem_fault){ .va = cpu->pc, .fsc = FSC_EXTERNAL, .fetch = true };
+        return false;
     }
-    memcpy(insn, cpu->fetch_host + (cpu->pc & 0xfff), 4);
+    cpu->fetch_va = cpu->pc & ~0xfffull;
+    cpu->fetch_host = e->host;
+    cpu->fetch_ops = fast_page(e->host);
+    cpu->fetch_guarded = e->guarded;
     return true;
 }
 
@@ -434,24 +434,31 @@ static enum step_result step(struct cpu *cpu)
 {
     uint32_t insn;
     unsigned btype;
+    struct fast_op *op;
     enum step_result res;
 
-    if (cpu->il)
+    if (__builtin_expect(cpu->il, 0))
         return take_sync(cpu, sync_target(cpu, 0), EC_ILLEGAL, 0, cpu->pc, false, 0);
-    if (!fetch(cpu, &insn)) {
+    /* This also finds a misaligned PC. */
+    if (__builtin_expect((cpu->pc & ~0xffcull) != cpu->fetch_va, 0) && !fetch_page(cpu)) {
         if (cpu->pc & 3)
             return take_sync(cpu, sync_target(cpu, 0), EC_PC_ALIGN, 0, cpu->pc, true, cpu->pc);
         return take_mem_fault(cpu, 0);
     }
+    memcpy(&insn, cpu->fetch_host + (cpu->pc & 0xfff), 4);
+    op = &cpu->fetch_ops[cpu->pc >> 2 & 1023];
+    if (__builtin_expect(op->insn != insn, 0))
+        fast_decode(op, insn);
     btype = cpu->btype;
-    if (btype) {
+    if (__builtin_expect(btype, 0)) {
         if (cpu->fetch_guarded && !valid_landing(cpu, insn, btype))
             return take_sync(cpu, sync_target(cpu, 0), EC_BTI, btype, cpu->pc, false, 0);
         cpu->btype = 0;
     }
-    res = cpu_decode_exec(cpu, insn);
-    if (res != STEP_OK)
-        cpu->btype = btype;             /* goes into SPSR_ELx */
+    res = op->run(cpu, op);
+    if (__builtin_expect(res == STEP_OK, 1))
+        return res;
+    cpu->btype = btype;                 /* goes into SPSR_ELx */
     switch (res) {
     case STEP_UNDEF:
         return take_undef(cpu, insn);

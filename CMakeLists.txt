@@ -29,6 +29,7 @@ add_library(g6core STATIC
   src/cpu/ldst.c
   src/cpu/mops.c
   src/cpu/fp.c
+  src/cpu/fast.c
   src/cpu/fpscalar.c
   src/cpu/simd.c
   src/cpu/sme.c

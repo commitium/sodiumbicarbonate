@@ -83,14 +83,22 @@ enum cpu_line {
 enum mmu_idx { IDX_EL0, IDX_EL1, IDX_EL1_PAN, IDX_EL2, IDX_EL3, NUM_IDX };
 
 struct cpu {
-    uint64_t x[31];
+    union {
+        struct {
+            uint64_t x[31];
+            uint64_t zero;      /* always 0 */
+            uint64_t unused;    /* writes to register 31 may go here */
+            uint64_t sp;        /* the selected stack pointer */
+        };
+        uint64_t r[34];         /* all of these by number, for fast.c */
+    };
     uint64_t pc;
-    uint64_t sp;            /* the selected stack pointer */
     bool n, z, c, v;
 
     /* Instruction fetch window: one page. */
     uint64_t fetch_va;
     const uint8_t *fetch_host;
+    struct fast_op *fetch_ops;  /* the decoded instructions of the page */
     bool fetch_guarded;
 
     unsigned lines;             /* pending interrupts: enum cpu_line */
