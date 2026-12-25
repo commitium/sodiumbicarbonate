@@ -6,8 +6,8 @@ Tensor G6 (Pixel 11). See [plan.md](plan.md) for the milestones.
 **Status: M7 done, M8 open.** It boots the Pixel 11's own kernel
 (Android 17, Linux 6.18), with Google's device tree for the chip, to a shell on
 all seven cores. It also boots all of Android 17: that of AOSP's virtual phone
-(Cuttlefish), with Android's generic kernel, on either board. It is not the Pixel's
-own system.
+(Cuttlefish), with Android's generic kernel, on either board, and that of the Pixel
+11's factory image, with the generic kernel and the virtual phone's drivers.
 
 No UFS storage, display controller, GPU, TPU or any other Pixel hardware beyond the
 cores, interrupt controller, timers and serial port is modelled. Instead there are
@@ -105,6 +105,25 @@ of `-c`:
 
 The kernel is Android's generic one, which the phone is based on. GrapheneOS's
 kernel, used above, only takes its own drivers and has none for the display.
+
+#### The Pixel 11's own system
+
+This takes `system`, `system_ext` and `product` from the phone's factory image, so
+its launcher, settings and Google's apps, and the kernel and the `vendor` partition,
+which has the drivers, from the virtual phone. Get the image of Android 17 for the
+Pixel 11 ("cubs") from <https://developers.google.com/android/images>, under Google's
+terms, and unpack it and the `image-cubs-*.zip` in it into a directory of its own:
+
+    SYSTEM=images/pixel11/unpacked tools/get-android.sh images/pixel11/disk
+    cd images/pixel11/disk
+    ../../../build/g6emu -j -m 6144 -k Image -i ramdisk.img -b disk.img -N -g 720x1280 -w 5900 \
+        -l log.txt -c "console=ttyAMA0 $(cat cmdline)"
+
+The first start took about an hour with other work going on, most of it for Android
+to prepare 250 apps; the next one took 6 minutes to the first picture. Tested with CP4A.261205.008.B2.
+`tools/android.py` hides one app, PixelDisplayService, which fails without the phone's
+display driver until Android gives up and restarts. Google's app "scone" also keeps
+failing, without consequences so far.
 
 Ctrl-A x quits. Run `cmake -B build` again afterwards to add the boot tests.
 `build/g6emu` without arguments lists the options.
