@@ -13,7 +13,7 @@ bool bus_init(struct bus *bus, uint64_t ram_base, uint64_t ram_size)
     bus->ram = calloc(1, ram_size);
     bus->ram_base = ram_base;
     bus->ram_size = ram_size;
-    bus->tags = calloc(1, ram_size / 16);
+    bus->tags = calloc(1, ram_size / 16 + 1);        /* translated code may look at one too many */
     return bus->ram && bus->tags;
 }
 

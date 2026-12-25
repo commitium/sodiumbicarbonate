@@ -445,21 +445,25 @@ static bool tags_match(struct cpu *cpu, const struct tlb_entry *e, uint64_t va, 
     return true;
 }
 
+static bool top_byte_ignored(const struct cpu *cpu, uint64_t va, enum mmu_idx idx)
+{
+    unsigned el = regime_el(idx);
+
+    return cpu->tcr[el] >> (el != 1 ? 20 : va >> 55 & 1 ? 38 : 37) & 1;
+}
+
 /* Drop an ignored top byte. */
 static uint64_t canonical(const struct cpu *cpu, uint64_t va, enum mmu_idx idx)
 {
-    unsigned el = regime_el(idx);
-    bool tbi = cpu->tcr[el] >> (el != 1 ? 20 : va >> 55 & 1 ? 38 : 37) & 1;
-
-    if (!tbi)
+    if (!top_byte_ignored(cpu, va, idx))
         return va;
-    return el == 1 ? (uint64_t)sext(va, 56) : va & ones(56);
+    return regime_el(idx) == 1 ? (uint64_t)sext(va, 56) : va & ones(56);
 }
 
 static void retag(uint64_t *tag, uint64_t page)
 {
     if (*tag != TLB_INVALID)
-        *tag = page | (*tag & (TLB_CHECKED | TLB_DEVICE));
+        *tag = page | (*tag & (TLB_CHECKED | TLB_DEVICE | TLB_OTHER_CHECK));
 }
 
 static bool allows(const struct tlb_entry *e, uint64_t page, enum access acc, bool unaligned)
@@ -540,11 +544,13 @@ static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
         else
             e->tag_x = TLB_INVALID;
     }
-    if (w.tagged && tag_check_mode(cpu, idx)) {
+    if (w.tagged && tag_check_mode(cpu, idx) && top_byte_ignored(cpu, va, idx)) {
+        uint64_t check = regime_el(idx) == 1 ? TLB_CHECKED : TLB_CHECKED | TLB_OTHER_CHECK;
+
         if (e->tag_r != TLB_INVALID)
-            e->tag_r |= TLB_CHECKED;
+            e->tag_r |= check;
         if (e->tag_w != TLB_INVALID)
-            e->tag_w |= TLB_CHECKED;
+            e->tag_w |= check;
     }
     e->tagged = w.tagged;
     e->frame = w.pa >> 12;

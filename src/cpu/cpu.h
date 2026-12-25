@@ -63,6 +63,7 @@ struct trap {
 #define TLB_INVALID 0x100ull
 #define TLB_CHECKED 0x200ull    /* tag checks may be needed */
 #define TLB_DEVICE 0x400ull     /* not RAM */
+#define TLB_OTHER_CHECK 0x800ull        /* with TLB_CHECKED: by other rules than those of EL1 */
 
 struct tlb_entry {
     uint64_t tag_r, tag_w, tag_x;   /* the page as last addressed, with an ignored top byte */
@@ -218,6 +219,7 @@ struct cpu {
     unsigned flush_asked;       /* cores whose TLB maintenance a DSB must wait for */
 
     struct bus *bus;
+    uintptr_t tag_bias;     /* a sixteenth of a host address plus this is where its tag is */
     struct machine *m;
     unsigned index;
 

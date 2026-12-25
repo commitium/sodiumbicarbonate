@@ -62,6 +62,7 @@ void cpu_reset(struct cpu *cpu, struct machine *m, unsigned index, uint64_t pc, 
     __atomic_fetch_and(&cpu->lines, LINE_FLUSH, __ATOMIC_SEQ_CST);
     cpu->m = m;
     cpu->bus = &m->bus;
+    cpu->tag_bias = (uintptr_t)m->bus.tags - ((uintptr_t)m->bus.ram >> 4);
     cpu->index = index;
     cpu->pc = pc;
     cpu->el = el;

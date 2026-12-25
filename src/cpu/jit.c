@@ -70,6 +70,9 @@ struct detour {
     unsigned index;                 /* of the instruction in the block */
     uint32_t op;
     bool only_fail;                 /* the handler was called already, and failed */
+    /* For memory accesses: the jump here when the TLB says no, the check of the tag that may
+       be the reason, and where to go on if it is fine. */
+    uint8_t *no_match, *check, *match;
     /* For floating point: a result that is not a normal number may still be a right one. */
     uint8_t *doubtful, *fine;       /* the jump here, and where to go if it is */
     enum { ALL_ZEROS, IF_ONE_IS, IF_FIRST_IS, IF_ALL_ARE, NO_ZERO } zeros;     /* which zeros are right */
@@ -97,6 +100,7 @@ struct jit {
     unsigned ncpus;
     /* Shared parts. */
     uint8_t *enter, *leave, *leave_step, *lookup, *lookup_indirect, *miss, *fault, *link, *stale, *undo;
+    uint8_t *check_tags[2][3];      /* for reads and writes, by how many granules they can touch */
 
     /* The block being translated. */
     const struct cpu *cpu;
@@ -536,6 +540,13 @@ static void emit_detour(struct jit *j, const struct detour *d, unsigned n)
 
     if (d->doubtful)
         emit_doubtful(j, d);
+    if (d->no_match) {
+        land(j, d->no_match);
+        byte(j, 0xe8);                                  /* CALL */
+        word(j, 0);
+        set_target(j->p - 4, d->check);
+        set_target(jump(j, CC_E), d->match);
+    }
     for (unsigned i = 0; i < d->jumps; i++)
         land(j, d->jump[i]);
     for (int h = 0; h < 16; h++)
@@ -1131,8 +1142,10 @@ static void find_memory(struct jit *j, struct detour *d, unsigned size, unsigned
         rr(j, true, MOV, RAX, RDX);
     alu_imm(j, true, AND, RDX, (int32_t)(~0xfffu | (align - 1)));
     rx(j, true, CMP, RDX, R12, RCX, 0, write ? TLB(tag_w) : TLB(tag_r));
-    detour_if(j, d, CC_NE);
+    d->no_match = jump(j, CC_NE);
+    d->check = j->check_tags[write][size > 16 ? 2 : size > align];
     rx(j, true, LOAD, RCX, R12, RCX, 0, TLB(addend));
+    d->match = j->p;
 }
 
 /* The address goes to RAX. */
@@ -2939,6 +2952,58 @@ static void emit_lookup(struct jit *j, bool indirect)
     jump_to(j, j->miss);
 }
 
+/*
+ * What mem_checked() does, after find_memory() did not find a match: RAX has the address,
+ * RCX the place in the TLB, RDX what was compared. If it may go ahead, set the zero flag, and
+ * RCX as find_memory() does. An access of 32 bytes can touch three granules.
+ */
+static void emit_check_tags(struct jit *j, bool write, unsigned granules)
+{
+    static const int last[] = { 0, 15, 31 };
+    uint8_t *fail[3], *out[3];
+
+    rx(j, true, XOR | 2, RDX, R12, RCX, 0, write ? TLB(tag_w) : TLB(tag_r));
+    shift_imm(j, true, SHL, RDX, 8);
+    alu_imm(j, true, CMP, RDX, TLB_CHECKED << 8);
+    out[0] = jump(j, CC_NE);
+    rx(j, true, LOAD, RCX, R12, RCX, 0, TLB(host));
+    rr(j, false, MOV, RAX, RDX);
+    alu_imm(j, false, AND, RDX, 0xfff);
+    rr(j, true, ADD, RDX, RCX);
+    shift_imm(j, true, ROL, RAX, 8);
+    for (unsigned i = 0; i <= granules; i++) {
+        rm(j, true, LEA, RDX, RCX, i == 2 ? 16 : i ? last[granules] : 0);
+        shift_imm(j, true, SHR, RDX, 4);
+        rm(j, true, ADD | 2, RDX, RBX, CPU(tag_bias));
+        rm(j, false, MOVZXB, RDX, RDX, 0);
+        rr(j, false, XOR, RAX, RDX);
+        alu_imm(j, false, AND, RDX, 15);
+        fail[i] = jump(j, CC_NE);
+    }
+    shift_imm(j, true, ROR, RAX, 8);
+    rr(j, true, SUB, RAX, RCX);
+    rr(j, false, CMP, RAX, RAX);
+    byte(j, 0xc3);
+    for (unsigned i = 0; i <= granules; i++)
+        land(j, fail[i]);
+    shift_imm(j, true, ROR, RAX, 8);
+    rr(j, true, MOV, RAX, RDX);
+    shift_imm(j, true, SHR, RDX, 55);
+    alu_imm(j, false, AND, RDX, 31);
+    alu_imm(j, false, CMP, RDX, 31);
+    out[1] = jump(j, CC_NE);
+    rm(j, true, LOAD, RDX, RBX, CPU(tcr[1]));
+    shift_imm(j, true, SHR, RDX, 58);
+    alu_imm(j, false, AND, RDX, 1);
+    alu_imm(j, false, CMP, RDX, 1);
+    out[2] = jump(j, CC_NE);
+    rr(j, true, SUB, RAX, RCX);
+    rr(j, false, CMP, RAX, RAX);
+    for (unsigned i = 0; i < 3; i++)
+        land(j, out[i]);
+    byte(j, 0xc3);
+}
+
 /* The parts that all blocks share. */
 static void emit_shared(struct jit *j)
 {
@@ -3007,6 +3072,12 @@ static void emit_shared(struct jit *j)
     emit_lookup(j, false);
     j->lookup_indirect = j->p;
     emit_lookup(j, true);
+
+    for (unsigned write = 0; write < 2; write++)
+        for (unsigned granules = 0; granules < 3; granules++) {
+            j->check_tags[write][granules] = j->p;
+            emit_check_tags(j, write, granules);
+        }
 }
 
 struct jit *jit_new(void)

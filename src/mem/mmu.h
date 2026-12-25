@@ -76,6 +76,25 @@ bool mem_store_slow(struct cpu *cpu, uint64_t va, unsigned size, const void *in,
                     enum mmu_idx idx);
 
 /*
+ * Where an access within a page goes in RAM if it needs a tag check and passes it, given
+ * the TLB entry for its page and its tag_r or tag_w. NULL if that takes a closer look.
+ */
+static inline uint8_t *mem_checked(const struct cpu *cpu, const struct tlb_entry *e, uint64_t tag,
+                                   uint64_t va, unsigned size)
+{
+    uint8_t *p;
+
+    if ((tag ^ (va & ~PAGE_MASK_4K)) << 8 != TLB_CHECKED << 8)
+        return NULL;
+    p = e->host + (va & PAGE_MASK_4K);
+    for (uintptr_t i = (uintptr_t)p >> 4; i <= ((uintptr_t)p + size - 1) >> 4; i++)
+        if (*(const uint8_t *)(i + cpu->tag_bias) != (va >> 56 & 15))
+            /* TCMA1: the kernel's pointers with the tag 15 go everywhere. */
+            return (va >> 55 & 31) == 31 && (cpu->tcr[1] >> 58 & 1) ? p : NULL;
+    return p;
+}
+
+/*
  * Guest accesses of 1 to 16 bytes in little-endian order. On failure they
  * return false with cpu->fault filled in, and memory is unchanged.
  */
@@ -85,9 +104,19 @@ static inline bool mem_load(struct cpu *cpu, uint64_t va, unsigned size, void *o
     struct tlb_entry *e = &cpu->tlb[idx][(va >> 12) & (TLB_SIZE - 1)];
     unsigned off = va & PAGE_MASK_4K;
 
-    if (e->tag_r == (va & ~PAGE_MASK_4K) && !(va & (size - 1))) {
-        copy_from_ram(out, e->host + off, size);
-        return true;
+    if (!(va & (size - 1))) {
+        if (e->tag_r == (va & ~PAGE_MASK_4K)) {
+            copy_from_ram(out, e->host + off, size);
+            return true;
+        }
+        if ((e->tag_r & TLB_CHECKED) && !cpu->tag_unchecked) {
+            uint8_t *p = mem_checked(cpu, e, e->tag_r, va, size);
+
+            if (p) {
+                copy_from_ram(out, p, size);
+                return true;
+            }
+        }
     }
     return mem_load_slow(cpu, va, size, out, idx);
 }
@@ -98,9 +127,19 @@ static inline bool mem_store(struct cpu *cpu, uint64_t va, unsigned size, const 
     struct tlb_entry *e = &cpu->tlb[idx][(va >> 12) & (TLB_SIZE - 1)];
     unsigned off = va & PAGE_MASK_4K;
 
-    if (e->tag_w == (va & ~PAGE_MASK_4K) && !(va & (size - 1))) {
-        copy_to_ram(e->host + off, in, size);
-        return true;
+    if (!(va & (size - 1))) {
+        if (e->tag_w == (va & ~PAGE_MASK_4K)) {
+            copy_to_ram(e->host + off, in, size);
+            return true;
+        }
+        if ((e->tag_w & TLB_CHECKED) && !cpu->tag_unchecked) {
+            uint8_t *p = mem_checked(cpu, e, e->tag_w, va, size);
+
+            if (p) {
+                copy_to_ram(p, in, size);
+                return true;
+            }
+        }
     }
     return mem_store_slow(cpu, va, size, in, idx);
 }
