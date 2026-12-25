@@ -66,12 +66,12 @@ static const struct sve_op pred_ops[] = {
 
 static enum step_result pred_vectors(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), pg = pg3(cpu, insn);
+    uint64_t es = bits(insn, 23, 22), pg = pg3(cpu, insn);
     union vreg *d = zd(cpu, insn), m = zn(cpu, insn);
 
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         if (active(pg, es, i))
             put(d, es, i, op->binary(cpu, el(d, es, i), el(&m, es, i), 8u << es));
     return STEP_OK;
@@ -80,7 +80,7 @@ static enum step_result pred_vectors(struct cpu *cpu, uint32_t insn, const struc
 /* The second operand is 0.5 or 1.0; for FMUL 0.5 or 2.0; for the last ones 0.0 or 1.0. */
 static enum step_result pred_immediate(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), pg = pg3(cpu, insn);
+    uint64_t es = bits(insn, 23, 22), pg = pg3(cpu, insn);
     union vreg *d = zd(cpu, insn);
     uint64_t imm;
 
@@ -92,7 +92,7 @@ static enum step_result pred_immediate(struct cpu *cpu, uint32_t insn, const str
         imm = fp_expand_imm(fmt_of(es), bit(insn, 5) ? 0x00 : 0x60);
     else
         imm = bit(insn, 5) ? fp_expand_imm(fmt_of(es), 0x70) : 0;
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         if (active(pg, es, i))
             put(d, es, i, op->binary(cpu, el(d, es, i), imm, 8u << es));
     return STEP_OK;
@@ -100,12 +100,12 @@ static enum step_result pred_immediate(struct cpu *cpu, uint32_t insn, const str
 
 static enum step_result pred_pairs(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), pg = pg3(cpu, insn);
+    uint64_t es = bits(insn, 23, 22), pg = pg3(cpu, insn);
     union vreg *d = zd(cpu, insn), n = *d, m = zn(cpu, insn);
 
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i++) {
+    for (unsigned i = 0; i < nels(cpu, es); i++) {
         const union vreg *v = i & 1 ? &m : &n;
 
         if (active(pg, es, i))
@@ -121,11 +121,11 @@ static const struct sve_op pair_ops[] = {
 static enum step_result vectors(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
     unsigned es = bits(insn, 23, 22);
-    union vreg r, n = zn(cpu, insn), m = zm(cpu, insn);
+    union vreg r = { 0 }, n = zn(cpu, insn), m = zm(cpu, insn);
 
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         put(&r, es, i, op->binary(cpu, el(&n, es, i), el(&m, es, i), 8u << es));
     *zd(cpu, insn) = r;
     return STEP_OK;
@@ -160,12 +160,12 @@ static const struct sve_op unary_ops[] = {
 
 static enum step_result pred_unary(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = op->arg ? bits(insn, 18, 17) : bits(insn, 23, 22), pg = pg3(cpu, insn);
+    uint64_t es = op->arg ? bits(insn, 18, 17) : bits(insn, 23, 22), pg = pg3(cpu, insn);
     union vreg *d = zd(cpu, insn), n = zn(cpu, insn);
 
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         if (active(pg, es, i))
             put(d, es, i, op->unary(cpu, el(&n, es, i), 8u << es));
     return STEP_OK;
@@ -215,11 +215,11 @@ static const struct sve_op estimate_ops[] = {
 static enum step_result unary(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
     unsigned es = bits(insn, 23, 22);
-    union vreg r, n = zn(cpu, insn);
+    union vreg r = { 0 }, n = zn(cpu, insn);
 
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         put(&r, es, i, op->unary(cpu, el(&n, es, i), 8u << es));
     *zd(cpu, insn) = r;
     return STEP_OK;
@@ -236,14 +236,14 @@ static enum step_result convert(struct cpu *cpu, uint32_t insn, const struct sve
         [3 << 2 | 1] = { FP_HALF, FP_DOUBLE }, [3 << 2 | 2] = { FP_DOUBLE, FP_SINGLE },
         [3 << 2 | 3] = { FP_SINGLE, FP_DOUBLE }, [0 << 2 | 2] = { FP_DOUBLE, FP_SINGLE },
     };
-    unsigned type = bits(insn, 23, 22) << 2 | bits(insn, 17, 16), pg = pg3(cpu, insn);
+    uint64_t type = bits(insn, 23, 22) << 2 | bits(insn, 17, 16), pg = pg3(cpu, insn);
     enum fp_format from = types[type].from, to = types[type].to;
     unsigned wf = fp_width(from), wt = fp_width(to), es = (wf > wt ? wf : wt) == 64 ? 3 : 2;
     union vreg *d = zd(cpu, insn), n = zn(cpu, insn);
     bool ahp = cpu->fp.ahp;
 
     cpu->fp.ahp = false;                /* SVE has no alternative half-precision */
-    for (unsigned i = 0; i < nels(es); i++) {
+    for (unsigned i = 0; i < nels(cpu, es); i++) {
         uint64_t v = el(&n, es, i);
 
         if (!active(pg, es, i))
@@ -266,14 +266,14 @@ static const struct sve_op convert_ops[] = {
 /* arg: 1 unsigned, 2 from integer */
 static enum step_result convert_integer(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned opc = bits(insn, 23, 22), opc2 = bits(insn, 18, 17), pg = pg3(cpu, insn);
+    uint64_t opc = bits(insn, 23, 22), opc2 = bits(insn, 18, 17), pg = pg3(cpu, insn);
     enum fp_format f = opc == 1 ? FP_HALF : opc == 2 || opc2 == 2 ? FP_SINGLE : FP_DOUBLE;
     unsigned wi = opc == 1 ? 8u << opc2 : opc == 2 || opc2 == 0 ? 32 : 64;
     unsigned es = wi == 64 || f == FP_DOUBLE ? 3 : wi == 32 || f == FP_SINGLE ? 2 : 1;
     union vreg *d = zd(cpu, insn), n = zn(cpu, insn);
     bool uns = op->arg & 1;
 
-    for (unsigned i = 0; i < nels(es); i++) {
+    for (unsigned i = 0; i < nels(cpu, es); i++) {
         uint64_t v = el(&n, es, i);
 
         if (!active(pg, es, i))
@@ -315,12 +315,12 @@ static const struct sve_op multiply_add_ops[] = {
 /* Zda, Pg/M, Zn, Zm */
 static enum step_result accumulate(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), pg = pg3(cpu, insn);
+    uint64_t es = bits(insn, 23, 22), pg = pg3(cpu, insn);
     union vreg *d = zd(cpu, insn), n = zn(cpu, insn), m = zm(cpu, insn);
 
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         if (active(pg, es, i))
             put(d, es, i, op->ternary(cpu, el(d, es, i), el(&n, es, i), el(&m, es, i), 8u << es));
     return STEP_OK;
@@ -329,12 +329,12 @@ static enum step_result accumulate(struct cpu *cpu, uint32_t insn, const struct 
 /* Zdn, Pg/M, Zm, Za */
 static enum step_result multiply_add(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), pg = pg3(cpu, insn);
+    uint64_t es = bits(insn, 23, 22), pg = pg3(cpu, insn);
     union vreg *d = zd(cpu, insn), m = zn(cpu, insn), a = zm(cpu, insn);
 
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         if (active(pg, es, i))
             put(d, es, i, op->ternary(cpu, el(&a, es, i), el(d, es, i), el(&m, es, i), 8u << es));
     return STEP_OK;
@@ -346,13 +346,13 @@ static enum step_result accumulate_indexed(struct cpu *cpu, uint32_t insn, const
     unsigned rm = es == 3 ? bits(insn, 19, 16) : bits(insn, 18, 16);
     unsigned index = es == 3 ? bit(insn, 20) : bits(insn, 20, 19);
     union vreg *d = zd(cpu, insn), n = zn(cpu, insn);
-    uint64_t b;
+    union vreg m = cpu->vr[rm];
 
     if (es == 1)
         index |= bit(insn, 22) << 2;
-    b = el(&cpu->vr[rm], es, index);
-    for (unsigned i = 0; i < nels(es); i++)
-        put(d, es, i, op->ternary(cpu, el(d, es, i), el(&n, es, i), b, 8u << es));
+    for (unsigned i = 0; i < nels(cpu, es); i++)
+        put(d, es, i, op->ternary(cpu, el(d, es, i), el(&n, es, i),
+                                  el(&m, es, in_segment(es, i, index)), 8u << es));
     return STEP_OK;
 }
 
@@ -361,9 +361,9 @@ static void multiply_long(struct cpu *cpu, uint32_t insn, int arg, unsigned rm, 
 {
     union vreg *d = zd(cpu, insn), n = zn(cpu, insn), m = cpu->vr[rm];
 
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < nels(cpu, 2); i++) {
         uint64_t a = n.h[2 * i + (arg & 1)];
-        uint64_t b = m.h[index < 0 ? 2 * i + (arg & 1) : (unsigned)index];
+        uint64_t b = m.h[index < 0 ? 2 * i + (arg & 1) : in_segment(1, 2 * i, (unsigned)index)];
 
         d->s[i] = (uint32_t)fp_muladd_h(d->s[i], arg & 2 ? fneg(FP_HALF, a) : a, b, &cpu->fp);
     }
@@ -388,7 +388,7 @@ static const struct sve_op long_ops[] = {
 
 static enum step_result complex_add(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), pg = pg3(cpu, insn);
+    uint64_t es = bits(insn, 23, 22), pg = pg3(cpu, insn);
     enum fp_format f = fmt_of(es);
     bool minus = bit(insn, 16);
     union vreg *d = zd(cpu, insn), n = *d, m = zn(cpu, insn);
@@ -396,7 +396,7 @@ static enum step_result complex_add(struct cpu *cpu, uint32_t insn, const struct
     (void)op;
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i += 2) {
+    for (unsigned i = 0; i < nels(cpu, es); i += 2) {
         uint64_t mr = el(&m, es, i), mi = el(&m, es, i + 1);
 
         if (active(pg, es, i))
@@ -408,14 +408,14 @@ static enum step_result complex_add(struct cpu *cpu, uint32_t insn, const struct
 }
 static const struct sve_op complex_add_ops[] = { { "fcadd", { NULL } }, { NULL } };
 
-static void complex_multiply(struct cpu *cpu, uint32_t insn, unsigned es, unsigned rot, unsigned pg,
+static void complex_multiply(struct cpu *cpu, uint32_t insn, unsigned es, unsigned rot, uint64_t pg,
                              unsigned rm, int index)
 {
     enum fp_format f = fmt_of(es);
     union vreg *d = zd(cpu, insn), n = zn(cpu, insn), m = cpu->vr[rm];
 
-    for (unsigned i = 0; i < nels(es); i += 2) {
-        unsigned j = index < 0 ? i : 2 * (unsigned)index;
+    for (unsigned i = 0; i < nels(cpu, es); i += 2) {
+        unsigned j = index < 0 ? i : in_segment(es, i, 2 * (unsigned)index);
         uint64_t a = el(&n, es, i + (rot & 1));
         uint64_t re = el(&m, es, j + (rot & 1)), im = el(&m, es, j + !(rot & 1));
 
@@ -445,9 +445,9 @@ static enum step_result complex_indexed(struct cpu *cpu, uint32_t insn, const st
 
     (void)op;
     if (bit(insn, 22))
-        complex_multiply(cpu, insn, 2, rot, ALL_TRUE, bits(insn, 19, 16), (int)bit(insn, 20));
+        complex_multiply(cpu, insn, 2, rot, all_true(cpu), bits(insn, 19, 16), (int)bit(insn, 20));
     else
-        complex_multiply(cpu, insn, 1, rot, ALL_TRUE, bits(insn, 18, 16), (int)bits(insn, 20, 19));
+        complex_multiply(cpu, insn, 1, rot, all_true(cpu), bits(insn, 18, 16), (int)bits(insn, 20, 19));
     return STEP_OK;
 }
 static const struct sve_op complex_ops[] = { { "fcmla", { NULL } }, { NULL } };
@@ -465,9 +465,9 @@ static uint64_t reduce(struct cpu *cpu, const struct sve_op *op, const uint64_t 
 /* Inactive elements are replaced by a value that changes nothing. */
 static enum step_result across(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), pg = pg3(cpu, insn);
+    uint64_t es = bits(insn, 23, 22), pg = pg3(cpu, insn);
     union vreg n = zn(cpu, insn);
-    uint64_t v[8], infinity = es == 1 ? 0x7c00 : es == 2 ? 0x7f800000 : 0x7ffull << 52, identity;
+    uint64_t v[MAX_VL / 2], infinity = es == 1 ? 0x7c00 : es == 2 ? 0x7f800000 : 0x7ffull << 52, identity;
 
     if (!es)
         return STEP_UNDEF;
@@ -479,9 +479,9 @@ static enum step_result across(struct cpu *cpu, uint32_t insn, const struct sve_
         identity = infinity;
     else                                        /* the default NaN */
         identity = infinity | 1ull << (es == 1 ? 9 : es == 2 ? 22 : 51);
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         v[i] = active(pg, es, i) ? el(&n, es, i) : identity;
-    *zd(cpu, insn) = (union vreg){ .d = { reduce(cpu, op, v, nels(es), 8u << es), 0 } };
+    *zd(cpu, insn) = (union vreg){ .d = { reduce(cpu, op, v, nels(cpu, es), 8u << es), 0 } };
     return STEP_OK;
 }
 static const struct sve_op across_ops[] = {
@@ -492,14 +492,14 @@ static const struct sve_op across_ops[] = {
 /* FADDA: strictly in order */
 static enum step_result add_in_order(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), pg = pg3(cpu, insn);
+    uint64_t es = bits(insn, 23, 22), pg = pg3(cpu, insn);
     union vreg *d = zd(cpu, insn), m = zn(cpu, insn);
     uint64_t acc = el(d, es, 0);
 
     (void)op;
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         if (active(pg, es, i))
             acc = fp_add(fmt_of(es), acc, el(&m, es, i), &cpu->fp);
     *d = (union vreg){ .d = { acc, 0 } };
@@ -534,15 +534,15 @@ static const struct sve_op compare_ops[] = {
 static enum step_result compare(struct cpu *cpu, uint32_t insn, const union vreg *m,
                                 const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), pg = pg3(cpu, insn), r = 0;
+    uint64_t es = bits(insn, 23, 22), pg = pg3(cpu, insn), r = 0;
     const union vreg *n = &cpu->vr[bits(insn, 9, 5)];
 
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         if (active(pg, es, i) && op->compare(cpu, el(n, es, i), el(m, es, i), 8u << es))
-            r |= 1u << (i << es);
-    cpu->p[bits(insn, 3, 0)] = (uint16_t)r;
+            r |= 1ull << (i << es);
+    cpu->p[bits(insn, 3, 0)] = r;
     return STEP_OK;
 }
 static enum step_result compare_vectors(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
@@ -577,7 +577,7 @@ static enum step_result trig_multiply_add(struct cpu *cpu, uint32_t insn, const 
     (void)op;
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i++) {
+    for (unsigned i = 0; i < nels(cpu, es); i++) {
         uint64_t b = el(&m, es, i);
         uint64_t c = coefficients[es - 1][imm + (b >> (w - 1) & 1) * 8];
 

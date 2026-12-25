@@ -138,6 +138,12 @@ if(Python3_FOUND AND QEMU_SYSTEM)
       COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/isa.sh $<TARGET_FILE:g6emu>
               --count ${G6_ISA_COUNT} --seed ${seed})
   endforeach()
+  # Longer vectors than these cores have outside streaming mode find wrong assumptions.
+  foreach(length 256 512)
+    add_test(NAME isa_vl${length}_vs_qemu
+      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/diff/isa.sh $<TARGET_FILE:g6emu>
+              --count ${G6_ISA_COUNT} --seed 5 --vl ${length})
+  endforeach()
 
   # Random page tables, with and without stage 2.
   foreach(seed 1 2 3 4 5 6)

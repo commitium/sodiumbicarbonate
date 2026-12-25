@@ -11,7 +11,8 @@ and serial port is modelled.
 
 All A64 integer, atomic, floating-point and Advanced SIMD instructions up to the
 Armv8.8/9.3 baseline are implemented, plus pointer authentication (QARMA3), BTI,
-memory tagging (MTE) and SVE2 with vectors of 128 bits. SME, SM3 and SM4 are
+memory tagging (MTE), SVE2 with vectors of 128 bits, and SME2 with streaming
+vectors of up to 512 bits. SM3 and SM4 are
 missing, and the ID registers say so. Exception levels EL0 to EL3, both stages of the MMU, the GICv3 with its
 virtual interface (without LPIs), timers, PSCI and multicore operation are tested
 against QEMU. With `-e 2` the Pixel kernel starts like on the phone, sets up

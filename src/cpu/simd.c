@@ -7,7 +7,7 @@
 
 static enum step_result done(struct cpu *cpu, unsigned rd, const union vreg *r)
 {
-    cpu->vr[rd] = *r;
+    set_v(cpu, rd, r);
     cpu->pc += 4;
     return STEP_OK;
 }
@@ -831,7 +831,7 @@ static uint32_t dot(uint32_t acc, const uint8_t *a, const uint8_t *b, bool ua, b
 }
 
 /* BFDOT and BFMMLA use fixed rounding and never set flags. */
-static uint32_t bfdot(uint32_t acc, const uint16_t *a, const uint16_t *b)
+uint32_t bf_dot(uint32_t acc, const uint16_t *a, const uint16_t *b)
 {
     struct fp_state st = { .rm = RM_ODD_INF, .fz = true, .dn = true };
     uint64_t p = fp_mul(FP_SINGLE, (uint64_t)a[0] << 16, (uint64_t)b[0] << 16, &st);
@@ -913,13 +913,13 @@ static enum step_result vec_3same_extra(struct cpu *cpu, uint32_t insn)
     }
     if (u && op == 0xd && size == 1 && q) {                 /* BFMMLA */
         for (unsigned i = 0; i < 4; i++)
-            r.s[i] = bfdot(bfdot(d.s[i], &n.h[(i / 2) * 4], &m.h[(i % 2) * 4]),
+            r.s[i] = bf_dot(bf_dot(d.s[i], &n.h[(i / 2) * 4], &m.h[(i % 2) * 4]),
                            &n.h[(i / 2) * 4 + 2], &m.h[(i % 2) * 4 + 2]);
         return done(cpu, rd, &r);
     }
     if (u && op == 0xf && size == 1) {                      /* BFDOT */
         for (unsigned i = 0; i < bytes / 4; i++)
-            r.s[i] = bfdot(d.s[i], &n.h[2 * i], &m.h[2 * i]);
+            r.s[i] = bf_dot(d.s[i], &n.h[2 * i], &m.h[2 * i]);
         return done(cpu, rd, &r);
     }
     if (u && op == 0xf && size == 3)
@@ -1013,7 +1013,7 @@ complex:;
             if (op == 0xe)
                 r.s[i] = dot(d.s[i], &n.b[4 * i], &m.b[4 * hl], u, u);
             else if (size == 1)
-                r.s[i] = bfdot(d.s[i], &n.h[2 * i], &m.h[2 * hl]);
+                r.s[i] = bf_dot(d.s[i], &n.h[2 * i], &m.h[2 * hl]);
             else                            /* SUDOT, USDOT */
                 r.s[i] = dot(d.s[i], &n.b[4 * i], &m.b[4 * hl], size == 2, size == 0);
         }

@@ -9,7 +9,8 @@ import argparse
 import random
 import re
 
-SCRATCH_MID = 512
+VL = 16                 # bytes in a vector
+SCRATCH_MID = 32 * VL   # of the scratch buffer (isa_runner.S)
 NO_REG = 99
 
 # Not data processing or memory access: covered by the system tests and Linux.
@@ -129,13 +130,17 @@ class Memory:
         r = self.r
         rn, rm = bits(insn, 9, 5), bits(insn, 20, 16)
         op, form = name.split("_", 1)
+        if form == "za_ri_":
+            return insn, [(rn, ("ptr", SCRATCH_MID - VL * bits(insn, 3, 0)))]
+        if form == "zt_br_":
+            return insn, [(rn, ("ptr", SCRATCH_MID))]
         if op.startswith("prf"):
             return insn, []
         if op in ("ldr", "str"):
             imm = bits(insn, 21, 16) << 3 | bits(insn, 12, 10)
             imm -= (imm & 256) * 2
-            return insn, [(rn, ("ptr", SCRATCH_MID - imm * (16 if form[0] == "z" else 2) & ~15))]
-        size = 1 << "bhwd".index(op[-1])
+            return insn, [(rn, ("ptr", SCRATCH_MID - imm * (VL if form[0] == "z" else VL // 8) & ~15))]
+        size = 1 << "bhwdq".index(op[-1])
         align = r.choice([size, size, 1, 16])
         base = ("ptr", SCRATCH_MID + (r.randrange(-4, 4) * align if rn != 31 else 0))
         if form.startswith("z_p_bi"):
@@ -143,9 +148,13 @@ class Memory:
                 return insn, [(rn, ("ptr", base[1] - (bits(insn, 21, 16) << "bhwd".index(op[-1]))))]
             regs = int(op[2]) if op[2] in "234" else 1
             imm = (bits(insn, 19, 16) ^ 8) - 8
-            base = ("ptr", base[1] - imm * 8 * regs)
+            base = ("ptr", base[1] - imm * VL // 2 * regs)
             return insn, [(rn, base)]
-        if form.startswith("z_p_br"):
+        if form.startswith("mz") and "_bi_" in form:
+            imm = (bits(insn, 19, 16) ^ 8) - 8
+            regs = 4 if form[-1] == "4" else 2
+            return insn, [(rn, ("ptr", base[1] - imm * VL * regs))]
+        if form.startswith("z_p_br") or form.startswith("mz") or form == "za_p_rrr_":
             if rm == rn:
                 return None
             return insn, [(rn, base), (rm, r.randrange(-8, 8) & 2**64 - 1)]
@@ -231,8 +240,22 @@ def predicate(r):
 
 
 def contiguous(name):
-    """Is this an SVE load or store with a scalar base and no vector of offsets?"""
-    return bool(re.match("(ld|st)[^_]*_z_p_b[ir]", name))
+    """Is this an SVE or SME load or store with a scalar base and no vector of offsets?"""
+    return bool(re.match("(ld|st)[^_]*_(z_p_b[ir]|mzx?_p|za_|zt_)", name))
+
+
+def modes(r, row):
+    """PSTATE.ZA and SM (times 2) for an instruction; mostly what it needs."""
+    features = " ".join(row[3])
+    if "FEAT_SME" in features and not re.search(r"FEAT_SVE2?\|", features):
+        # QEMU has SVE2.1, which has some of them out of streaming mode.
+        # It runs others that need the mode without it (SQRSHR and the like).
+        streaming = "SVE" in features or "rshr" in row[2] or r.randrange(16) != 0
+        return streaming * 2 | (r.randrange(16) != 0)
+    # Later extensions that QEMU has make these legal in streaming mode.
+    if re.match(r"([SU]CVTF|FCVT[A-Z]*)_asisd(misc|shf)|pmull[bt]_z_zz_q|aes|sm4e|rax1|compact|fexpa", row[2]):
+        return r.randrange(2)
+    return (r.randrange(4) == 0) * 2 | r.randrange(2)
 
 
 def fpcr(r):
@@ -252,7 +275,11 @@ def main():
     p.add_argument("--match", default="", help="only encodings whose name matches this regex")
     p.add_argument("--only", type=int, help="keep a single record and dump its whole state")
     p.add_argument("--list", action="store_true", help="print the index, word and name of each")
+    p.add_argument("--vl", type=int, default=128, help="bits in a vector")
     args = p.parse_args()
+    global VL, SCRATCH_MID
+    VL = args.vl // 8
+    SCRATCH_MID = 32 * VL
 
     r = random.Random(args.seed)
     rows, features = load_table(args.table), load_features(args.features)
@@ -269,6 +296,9 @@ def main():
             continue
         if not re.search(args.match, name):
             continue
+        # QEMU keeps the rest of a longer Z register in SHLL and loads of one element of V.
+        if VL > 16 and re.match("SHLL_|LD[1-4]_asisdlso", name):
+            continue
         done = tries = 0
         while done < args.count and tries < 200:
             tries += 1
@@ -278,7 +308,7 @@ def main():
                 continue
             if re.match("fsubr|fn?m(ad|sb)", name) and not insn >> 22 & 3:
                 continue                # reserved, but QEMU has a BFloat16 form
-            sve = insn >> 25 & 15 == 2 and re.match("ld|st|prf", name)
+            sve = insn >> 25 & 7 in (0, 2) and re.match("ld|st|prf", name)
             if insn >> 25 & 5 == 4 or sve:          # loads and stores
                 fixed = memory.sve(insn, name) if sve else memory.fix(insn)
                 if fixed is None:
@@ -303,7 +333,13 @@ def main():
                 pg = predicates[chosen][bits(insn, 12, 10)]
                 if not any(pg >> i * step & 1 for i in range(first)):
                     continue
-            records.append((insn, fpcr(r), chosen, regs, name))
+            # QEMU leaves elements after the last active one alone when it loads a
+            # vertical slice of ZA, instead of zeroing them.
+            if re.match("ld1._za", name) and bits(insn, 15, 15):
+                pg = predicates[chosen][(bits(insn, 12, 10) + VL // 16 - 1) % 16]
+                if not pg >> (16 - (1 << "bhwdq".index(name[3]))) & 1:
+                    continue
+            records.append((insn, fpcr(r), chosen, regs, name, modes(r, row)))
             done += 1
         if not done and not re.match("(CPYF?|SET)[PM]", name):      # tests/asm/mops.S
             raise SystemExit(f"no usable instances of {name}")
@@ -323,12 +359,12 @@ def main():
         return f".quad scratch + {v[1] + (v[2] << 56)}"
 
     with open(args.output, "w") as f:
-        f.write(f"    .equ DUMP, {int(args.only is not None)}\n    .include \"isa_runner.S\"\n")
+        f.write(f"    .equ VL, {VL}\n    .equ DUMP, {int(args.only is not None)}\n    .include \"isa_runner.S\"\n")
         f.write("records:\n")
-        for insn, fp, s, regs, name in records:
+        for insn, fp, s, regs, name, mode in records:
             # A failed tag check of CAS is a write in QEMU, unlike other atomics, and one
             # of an SVE store is a read.
-            ignored = bool(re.match("CAS|st", name)) << 6 | contiguous(name) << 31
+            ignored = bool(re.match("CAS|st", name)) << 6 | contiguous(name) << 31 | mode << 29
             f.write(f"    .word {insn:#x}, {fp:#x}, {s}, {ignored}   // {name}\n")
             for reg, v in regs:
                 f.write(f"    .quad {reg}\n    {quad(v)}\n")
@@ -345,7 +381,7 @@ def main():
                 f.write(f"    .hword {p:#x}\n")
             f.write(f"    .hword {0xffff >> r.choice([0, 0, r.randrange(17)]):#x}\n    .balign 16\n")
         f.write("pattern:\n")
-        for _ in range(128):
+        for _ in range(8 * VL + 4):
             f.write(f"    .quad {interesting(r):#x}\n")
 
 

@@ -29,6 +29,7 @@ static void usage(const char *argv0)
             "  -e EL    highest exception level, 1 to 3; execution starts there\n"
             "  -a ADDR  load address for raw binaries\n"
             "  -n N     stop after N ticks\n"
+            "  -V BITS  longest SVE vectors, 128 to 512 (these cores have 128)\n"
             "  -r       print registers on exit\n"
             "  -v       report undefined instructions and unmapped accesses\n"
             "In a terminal, Ctrl-A x quits.\n", argv0, argv0, G6_NCORES);
@@ -103,13 +104,13 @@ int main(int argc, char **argv)
     uint64_t limit = 0, raw_addr = 0, entry, ram = 0;
     const char *kernel = NULL, *initrd = NULL, *cmdline = NULL, *dtb = NULL;
     const struct board *board = &board_virt;
-    unsigned cores = G6_NCORES, start_el = 1;
+    unsigned cores = G6_NCORES, start_el = 1, max_vl = 16;
     bool regs = false, verbose = false;
     static struct machine m;
     enum step_result res;
     int opt, status;
 
-    while ((opt = getopt(argc, argv, "k:i:d:c:s:m:e:a:n:rv")) != -1) {
+    while ((opt = getopt(argc, argv, "k:i:d:c:s:m:e:a:n:V:rv")) != -1) {
         switch (opt) {
         case 'k': kernel = optarg; break;
         case 'i': initrd = optarg; break;
@@ -120,6 +121,7 @@ int main(int argc, char **argv)
         case 'e': start_el = (unsigned)strtoul(optarg, NULL, 0); break;
         case 'a': raw_addr = strtoull(optarg, NULL, 0); break;
         case 'n': limit = strtoull(optarg, NULL, 0); break;
+        case 'V': max_vl = (unsigned)strtoul(optarg, NULL, 0) / 8; break;
         case 'r': regs = true; break;
         case 'v': verbose = true; break;
         default: usage(argv[0]); return EXIT_USAGE;
@@ -130,7 +132,8 @@ int main(int argc, char **argv)
     if (!raw_addr)
         raw_addr = board->ram_base + 0x200000;
     if (optind + (kernel ? 0 : 1) != argc || (dtb && !kernel) || cores < 1 || cores > G6_NCORES ||
-        start_el < 1 || start_el > 3 || ram < 16 << 20) {
+        start_el < 1 || start_el > 3 || ram < 16 << 20 ||
+        max_vl < 16 || max_vl > MAX_VL) {
         usage(argv[0]);
         return EXIT_USAGE;
     }
@@ -139,6 +142,7 @@ int main(int argc, char **argv)
         return 1;
     }
     m.verbose = verbose;
+    m.max_vl = max_vl;
     m.semihosting = !kernel;
     if (kernel ? !setup_linux(&m, kernel, initrd, dtb, cmdline, &entry)
                : !load_image(&m.bus, argv[optind], raw_addr, &entry)) {

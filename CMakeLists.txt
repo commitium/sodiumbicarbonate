@@ -31,6 +31,9 @@ add_library(g6core STATIC
   src/cpu/fp.c
   src/cpu/fpscalar.c
   src/cpu/simd.c
+  src/cpu/sme.c
+  src/cpu/sme_array.c
+  src/cpu/sme_multi.c
   src/cpu/sve.c
   src/cpu/sve_fp.c
   src/cpu/sve_mem.c

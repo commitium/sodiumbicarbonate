@@ -9,8 +9,7 @@ static uint64_t get(const struct cpu *cpu, unsigned r, enum fp_format f)
 
 static enum step_result put(struct cpu *cpu, unsigned r, enum fp_format f, uint64_t v)
 {
-    cpu->vr[r].d[0] = v & ones(fp_width(f));
-    cpu->vr[r].d[1] = 0;
+    cpu->vr[r] = (union vreg){ .d[0] = v & ones(fp_width(f)) };
     cpu->pc += 4;
     return STEP_OK;
 }
@@ -53,7 +52,7 @@ static enum step_result fp_int(struct cpu *cpu, uint32_t insn, enum fp_format f)
     if (op >= 6 && rmode == 1 && type == 2 && sf) {         /* FMOV Vn.D[1] */
         if (op == 6)
             return to_gpr(cpu, rd, true, cpu->vr[rn].d[1]);
-        cpu->vr[rd].d[1] = reg_zr(cpu, rn);
+        cpu->vr[rd] = (union vreg){ .d = { cpu->vr[rd].d[0], reg_zr(cpu, rn) } };
         cpu->pc += 4;
         return STEP_OK;
     }

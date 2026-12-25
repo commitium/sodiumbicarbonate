@@ -65,7 +65,7 @@ static enum step_result literal(struct cpu *cpu, uint32_t insn)
             return STEP_UNDEF;
         if (!mem_load(cpu, addr, 4u << opc, &r, cpu->idx))
             return STEP_FAULT;
-        cpu->vr[rt] = r;
+        set_v(cpu, rt, &r);
         return ok(cpu);
     }
     if (opc != 3) {     /* 3 is PRFM */
@@ -112,8 +112,8 @@ static enum step_result pair(struct cpu *cpu, uint32_t insn)
             !mem_load(cpu, addr + size, size, &r2, cpu->idx))
             return STEP_FAULT;
         if (simd) {
-            cpu->vr[rt] = r1;
-            cpu->vr[rt2] = r2;
+            set_v(cpu, rt, &r1);
+            set_v(cpu, rt2, &r2);
         } else {
             set_zr(cpu, rt, true, ldpsw ? (uint64_t)sext(r1.d[0], 32) : r1.d[0]);
             set_zr(cpu, rt2, true, ldpsw ? (uint64_t)sext(r2.d[0], 32) : r2.d[0]);
@@ -290,7 +290,7 @@ static enum step_result single(struct cpu *cpu, uint32_t insn)
         if (opc & 1) {
             if (!mem_load(cpu, addr, 1u << scale, &r, idx))
                 return STEP_FAULT;
-            cpu->vr[rt] = r;
+            set_v(cpu, rt, &r);
         } else if (!mem_store(cpu, addr, 1u << scale, &cpu->vr[rt], idx)) {
             return STEP_FAULT;
         }
@@ -439,6 +439,8 @@ static enum step_result simd_multiple(struct cpu *cpu, uint32_t insn)
     }
     if (size == 3 && !q && selem != 1)
         return STEP_UNDEF;
+    if (cpu->sm)
+        return sme_illegal(cpu);
     if (!check_sp(cpu, rn))
         return STEP_TRAP;
     base = addr = reg_sp(cpu, rn);
@@ -461,7 +463,7 @@ static enum step_result simd_multiple(struct cpu *cpu, uint32_t insn)
     }
     if (is_load)
         for (unsigned i = 0; i < rpt * selem; i++)
-            cpu->vr[(rt + i) % 32] = r[i];
+            set_v(cpu, (rt + i) % 32, &r[i]);
     if (post)
         set_sp(cpu, rn, true, base + (rm == 31 ? addr - base : cpu->x[rm]));
     return ok(cpu);
@@ -505,6 +507,8 @@ static enum step_result simd_single(struct cpu *cpu, uint32_t insn)
         scale = size;
         replicate = true;
     }
+    if (cpu->sm)
+        return sme_illegal(cpu);
     if (!check_sp(cpu, rn))
         return STEP_TRAP;
     bytes = 1u << scale;
@@ -529,7 +533,7 @@ static enum step_result simd_single(struct cpu *cpu, uint32_t insn)
     }
     if (is_load)
         for (unsigned i = 0; i < selem; i++)
-            cpu->vr[(rt + i) % 32] = r[i];
+            set_v(cpu, (rt + i) % 32, &r[i]);
     if (post)
         set_sp(cpu, rn, true, base + (rm == 31 ? addr - base : cpu->x[rm]));
     return ok(cpu);

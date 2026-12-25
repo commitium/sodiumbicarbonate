@@ -40,6 +40,9 @@ uint64_t fp_sqrt(enum fp_format f, uint64_t a, struct fp_state *st);
 uint64_t fp_muladd(enum fp_format f, uint64_t acc, uint64_t a, uint64_t b, struct fp_state *st);
 /* Half-precision a and b, single-precision accumulator (FMLAL). */
 uint64_t fp_muladd_h(uint64_t acc, uint64_t a, uint64_t b, struct fp_state *st);
+/* acc + (a0 * b0 + a1 * b1), rounding the bracket and the sum. Same formats. */
+uint64_t fp_dot_h(uint64_t acc, uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1,
+                  struct fp_state *st);
 uint64_t fp_recps(enum fp_format f, uint64_t a, uint64_t b, struct fp_state *st);
 uint64_t fp_rsqrts(enum fp_format f, uint64_t a, uint64_t b, struct fp_state *st);
 

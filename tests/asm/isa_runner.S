@@ -5,11 +5,13 @@
  * the handler on SP_EL1, which points at the output frame.
  *
  * Frame: x0-x30, sp, v0-v31, nzcv, fpsr, esr, elr, far, rgsr, scratch memory and
- * its tags, p0-p15 and FFR. That memory is tagged 5, except (usually) for some
+ * its tags, p0-p15 and FFR, z0-z31, SVCR, ZT0 and ZA. The vector length VL is the
+ * same in and out of streaming mode. Each 128 bits of a vector start out as the
+ * value given for the V register, for that and the following ones. That memory is tagged 5, except (usually) for some
  * granules with 9; tag 0 in a pointer matches everything (TCMA), which is what
  * the runner itself relies on.
  */
-    .arch   armv8.5-a+crc+memtag+sve2
+    .arch   armv8.5-a+crc+memtag+sve2+sme2
     .equ    UART, 0x09000000
     .equ    F_V, 256
     .equ    F_NZCV, 768
@@ -18,10 +20,18 @@
     .equ    F_ELR, 792
     .equ    F_FAR, 800
     .equ    F_MEM, 816
-    .equ    MEM_SIZE, 1024
+    .equ    MEM_SIZE, 64 * VL
     .equ    F_TAGS, F_MEM + MEM_SIZE
     .equ    F_PRED, F_TAGS + MEM_SIZE / 16
-    .equ    FRAME, F_PRED + 48
+    .equ    F_Z, F_PRED + 17 * 8 + 8
+    .equ    F_SVCR, F_Z + 32 * VL
+    .equ    F_ZT, F_SVCR + 16
+    .equ    F_ZA, F_ZT + 64
+    .equ    FRAME, F_ZA + VL * VL
+    /* Flags in a record, next to the ESR bits not to compare */
+    .equ    SAME_TAGS, 1 << 31      /* no granules with 9 */
+    .equ    STREAMING, 1 << 30
+    .equ    ZA_ON, 1 << 29
     .equ    IN_PRED, 784            /* in a register set */
     .equ    SET_SIZE, 832
 
@@ -31,10 +41,14 @@ _start:
     msr     spsel, #1
     ldr     x0, =vectors
     msr     vbar_el1, x0
-    mov     x0, #3 << 20 | 3 << 16
+    ldr     x0, =3 << 24 | 3 << 20 | 3 << 16
     msr     cpacr_el1, x0
     isb
-    msr     s3_0_c1_c2_0, xzr       /* ZCR_EL1: vectors of 128 bits */
+    mov     x0, #VL / 16 - 1
+    msr     s3_0_c1_c2_0, x0        /* ZCR_EL1 */
+    mov     x1, #1 << 30            /* EZT0 */
+    orr     x0, x0, x1
+    msr     s3_0_c1_c2_6, x0        /* SMCR_EL1 */
     /* Identity map: 1 GB of Device memory, then 1 GB of Normal memory. */
     ldr     x0, =0xf000             /* attribute 0 Device, 1 Normal and tagged */
     msr     mair_el1, x0
@@ -84,12 +98,63 @@ next:
     b.ne    1b
     add     x5, x20, #16
     mov     w6, #3
+    mov     w22, #0                 /* V registers with a given value */
 1:  ldp     x1, x2, [x5], #16
     cmp     x1, #95                 /* x0-x30, sp, then halves of v0-v31 */
     b.hi    2f
     str     x2, [x4, x1, lsl #3]
+    subs    w1, w1, #32
+    b.lo    2f
+    lsr     w1, w1, #1
+    mov     w7, #1
+    lsl     w7, w7, w1
+    orr     w22, w22, w7
 2:  subs    w6, w6, #1
     b.ne    1b
+
+    /* The full Z registers, P registers and FFR. */
+    ldr     x5, =in_z
+    add     x6, x4, #F_V
+    mov     w1, #0
+1:  mov     w2, #0
+    lsr     w3, w22, w1
+2:  add     w7, w1, w2
+    tst     w3, #1
+    csel    w7, w7, w1, eq
+    and     w7, w7, #31
+    add     x7, x6, w7, uxtw #4
+    ldp     x7, x8, [x7]
+    stp     x7, x8, [x5], #16
+    add     w2, w2, #1
+    cmp     w2, #VL / 16
+    b.ne    2b
+    add     w1, w1, #1
+    cmp     w1, #32
+    b.ne    1b
+    ldr     x5, =in_p
+    add     x6, x4, #IN_PRED
+    mov     w1, #0
+1:  mov     w2, #0
+2:  add     w7, w1, w2
+    and     w7, w7, #15
+    ldrh    w7, [x6, w7, uxtw #1]
+    strh    w7, [x5], #2
+    add     w2, w2, #1
+    cmp     w2, #VL / 16
+    b.ne    2b
+    add     w1, w1, #1
+    cmp     w1, #16
+    b.ne    1b
+    ldrh    w7, [x6, #32]
+    mov     w8, #0xffff
+    strh    w7, [x5], #2
+    cmp     w7, w8
+    csel    w7, w7, wzr, eq
+    mov     w2, #1
+1:  strh    w7, [x5], #2
+    add     w2, w2, #1
+    cmp     w2, #VL / 16
+    b.lo    1b
 
     ldr     x5, =scratch
     ldr     x6, =pattern
@@ -105,8 +170,8 @@ next:
     mov     x8, #9 << 56
     tst     x2, #0x70
     csel    x7, x7, x8, ne
-    ldr     w9, [x20, #12]          /* bit 31: no granules with 9 */
-    tst     w9, #1 << 31
+    ldr     w9, [x20, #12]
+    tst     w9, #SAME_TAGS
     b.eq    2f
     mov     x7, #5 << 56
 2:
@@ -143,13 +208,32 @@ next:
     ldr     x1, =out_frame
     mov     sp, x1
 
-    ldr     x1, =in_frame + F_V
-    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
-    ldr     q\n, [x1, #\n * 16]
-    .endr
-    add     x1, x4, #IN_PRED
+    ldr     x1, =current
+    ldr     x1, [x1]
+    ldr     w5, [x1, #12]
+    msr     svcr, xzr
+    ldr     x1, =in_p
     ldr     p0, [x1, #16, mul vl]
     wrffr   p0.b
+    ubfx    x0, x5, #29, #1
+    ubfx    x2, x5, #30, #1
+    orr     x0, x2, x0, lsl #1
+    msr     svcr, x0
+    tbz     w5, #29, 2f
+    ldr     x2, =pattern
+    ldr     zt0, [x2]
+    add     x2, x2, #16
+    mov     w12, #0
+1:  ldr     za[w12, 0], [x2]
+    add     x2, x2, #VL
+    add     w12, w12, #1
+    cmp     w12, #VL
+    b.ne    1b
+2:  ldr     x1, =in_z
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    ldr     z\n, [x1, #\n, mul vl]
+    .endr
+    ldr     x1, =in_p
     .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
     ldr     p\n, [x1, #\n, mul vl]
     .endr
@@ -196,13 +280,36 @@ handler:
     .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
     str     q\n, [x1, #\n * 16]
     .endr
-    add     x1, sp, #F_PRED
-    stp     xzr, xzr, [x1, #32]
+    ldr     x1, =F_PRED
+    add     x1, sp, x1
+    mov     x2, x1
+    ldr     x3, =FRAME - F_PRED
+1:  stp     xzr, xzr, [x2], #16
+    subs    x3, x3, #16
+    b.ne    1b
     .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
     str     p\n, [x1, #\n, mul vl]
     .endr
-    rdffr   p0.b
+    mrs     x3, svcr
+    tbnz    w3, #0, 1f
+    rdffr   p0.b                    /* not in streaming mode */
     str     p0, [x1, #16, mul vl]
+1:  add     x1, x1, #F_Z - F_PRED
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    str     z\n, [x1, #\n, mul vl]
+    .endr
+    add     x1, x1, #32 * VL
+    str     x3, [x1], #16
+    tbz     w3, #1, 2f
+    str     zt0, [x1]
+    add     x1, x1, #64
+    mov     w12, #0
+1:  str     za[w12, 0], [x1]
+    add     x1, x1, #VL
+    add     w12, w12, #1
+    cmp     w12, #VL
+    b.ne    1b
+2:  msr     svcr, xzr
     mrs     x0, spsr_el1
     and     x0, x0, #0xf0000000
     mrs     x1, fpsr
@@ -213,6 +320,9 @@ handler:
     ldr     x1, =current
     ldr     x1, [x1]
     ldr     w1, [x1, #12]           /* bits not to compare */
+    bic     w1, w1, #SAME_TAGS
+    bic     w1, w1, #STREAMING
+    bic     w1, w1, #ZA_ON
     bic     w0, w0, w1
     mrs     x1, elr_el1
     str     x0, [sp, #F_ESR]
@@ -238,7 +348,7 @@ handler:
     b.ne    1b
 
     mov     x0, sp
-    mov     x1, #FRAME
+    ldr     x1, =FRAME
     mov     w2, #-1
 1:  ldr     x3, [x0], #8
     crc32cx w2, w2, x3
@@ -251,7 +361,7 @@ handler:
     ldr     w0, [x0]
     cbz     w0, 3f
     mov     x15, sp                 /* print the whole frame as well */
-    mov     x14, #FRAME
+    ldr     x14, =FRAME
 2:  ldr     x0, [x15], #8
     mov     w1, #60
     bl      put_hex
@@ -313,6 +423,11 @@ current:
     .space  16
 in_frame:
     .space  SET_SIZE
+    .balign 16
+in_z:
+    .space  32 * VL
+in_p:
+    .space  17 * VL / 8 + 2
     .balign 16
 out_frame:
     .space  FRAME

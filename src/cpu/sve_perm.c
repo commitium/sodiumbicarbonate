@@ -5,11 +5,11 @@ static union vreg *zd(struct cpu *cpu, uint32_t insn) { return &cpu->vr[bits(ins
 static union vreg zn(const struct cpu *cpu, uint32_t insn) { return cpu->vr[bits(insn, 9, 5)]; }
 static union vreg zm(const struct cpu *cpu, uint32_t insn) { return cpu->vr[bits(insn, 20, 16)]; }
 
-static union vreg fill(unsigned es, uint64_t v)
+static union vreg fill(const struct cpu *cpu, unsigned es, uint64_t v)
 {
-    union vreg r;
+    union vreg r = { 0 };
 
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         put(&r, es, i, v);
     return r;
 }
@@ -19,10 +19,10 @@ static union vreg fill(unsigned es, uint64_t v)
 /* arg: 0 ZIP, 1 UZP, 2 TRN; plus 4 for the second halves or odd elements */
 static enum step_result permute(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), half = nels(es) / 2, second = op->arg >> 2 & 1;
-    union vreg r, src[2] = { zn(cpu, insn), zm(cpu, insn) };
+    unsigned es = bits(insn, 23, 22), half = nels(cpu, es) / 2, second = op->arg >> 2 & 1;
+    union vreg r = { 0 }, src[2] = { zn(cpu, insn), zm(cpu, insn) };
 
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         switch (op->arg & 3) {
         case 0: put(&r, es, i, el(&src[i & 1], es, i / 2 + second * half)); break;
         case 1: put(&r, es, i, el(&src[i / half], es, 2 * (i % half) + second)); break;
@@ -42,12 +42,12 @@ static enum step_result table(struct cpu *cpu, uint32_t insn, const struct sve_o
     unsigned es = bits(insn, 23, 22), rn = bits(insn, 9, 5), regs = op->arg ? (unsigned)op->arg : 1;
     union vreg r = *zd(cpu, insn), m = zm(cpu, insn);
 
-    for (unsigned i = 0; i < nels(es); i++) {
+    for (unsigned i = 0; i < nels(cpu, es); i++) {
         uint64_t index = el(&m, es, i);
 
-        if (index < regs * nels(es))
-            put(&r, es, i, el(&cpu->vr[(rn + index / nels(es)) % 32], es,
-                              (unsigned)index % nels(es)));
+        if (index < regs * nels(cpu, es))
+            put(&r, es, i, el(&cpu->vr[(rn + index / nels(cpu, es)) % 32], es,
+                              (unsigned)index % nels(cpu, es)));
         else if (op->arg)
             put(&r, es, i, 0);
     }
@@ -70,13 +70,13 @@ static void two_vectors(const struct cpu *cpu, uint32_t insn, bool consecutive, 
 static enum step_result ext(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
     unsigned pos = bits(insn, 20, 16) << 3 | bits(insn, 12, 10);
-    union vreg r, v[2];
+    union vreg r = { 0 }, v[2];
 
     two_vectors(cpu, insn, op->arg, v);
-    if (pos >= SVE_BYTES)
+    if (pos >= cpu->vl)
         pos = 0;
-    for (unsigned i = 0; i < SVE_BYTES; i++)
-        r.b[i] = v[(i + pos) / SVE_BYTES].b[(i + pos) % SVE_BYTES];
+    for (unsigned i = 0; i < cpu->vl; i++)
+        r.b[i] = v[(i + pos) / cpu->vl].b[(i + pos) % cpu->vl];
     *zd(cpu, insn) = r;
     return STEP_OK;
 }
@@ -86,14 +86,14 @@ static const struct sve_op ext_con_ops[] = { { "ext", { NULL }, 0, 1 }, { NULL }
 /* The first vector from its first to its last active element, then the second one. */
 static enum step_result splice(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), pg = pg3(cpu, insn), k = 0;
+    uint64_t es = bits(insn, 23, 22), pg = pg3(cpu, insn), k = 0;
     int first = sve_first_active(pg, es), last = sve_last_active(pg, es);
-    union vreg r, v[2];
+    union vreg r = { 0 }, v[2];
 
     two_vectors(cpu, insn, op->arg, v);
     for (int i = first; first >= 0 && i <= last; i++)
         put(&r, es, k++, el(&v[0], es, (unsigned)i));
-    for (unsigned i = 0; k < nels(es); i++)
+    for (unsigned i = 0; k < nels(cpu, es); i++)
         put(&r, es, k++, el(&v[1], es, i));
     *zd(cpu, insn) = r;
     return STEP_OK;
@@ -106,11 +106,11 @@ static const struct sve_op splice_con_ops[] = { { "splice", { NULL }, 0, 1 }, { 
 static enum step_result rev(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
     unsigned es = bits(insn, 23, 22);
-    union vreg r, n = zn(cpu, insn);
+    union vreg r = { 0 }, n = zn(cpu, insn);
 
     (void)op;
-    for (unsigned i = 0; i < nels(es); i++)
-        put(&r, es, i, el(&n, es, nels(es) - 1 - i));
+    for (unsigned i = 0; i < nels(cpu, es); i++)
+        put(&r, es, i, el(&n, es, nels(cpu, es) - 1 - i));
     *zd(cpu, insn) = r;
     return STEP_OK;
 }
@@ -120,12 +120,12 @@ static const struct sve_op rev_ops[] = { { "rev", { NULL } }, { NULL } };
 static enum step_result unpack(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
     unsigned es = bits(insn, 23, 22);
-    union vreg r, n = zn(cpu, insn);
+    union vreg r = { 0 }, n = zn(cpu, insn);
 
     if (!es)
         return STEP_UNDEF;
-    for (unsigned i = 0; i < nels(es); i++)
-        put(&r, es, i, (uint64_t)iel(&n, es - 1, i + (op->arg & 2 ? nels(es) : 0), op->arg & 1));
+    for (unsigned i = 0; i < nels(cpu, es); i++)
+        put(&r, es, i, (uint64_t)iel(&n, es - 1, i + (op->arg & 2 ? nels(cpu, es) : 0), op->arg & 1));
     *zd(cpu, insn) = r;
     return STEP_OK;
 }
@@ -136,11 +136,11 @@ static const struct sve_op unpack_ops[] = {
 
 static enum step_result compact(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = 2 + bit(insn, 22), pg = pg3(cpu, insn), k = 0;
+    uint64_t es = 2 + bit(insn, 22), pg = pg3(cpu, insn), k = 0;
     union vreg r = { 0 }, n = zn(cpu, insn);
 
     (void)op;
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         if (active(pg, es, i))
             put(&r, es, k++, el(&n, es, i));
     *zd(cpu, insn) = r;
@@ -155,7 +155,7 @@ static enum step_result insr(struct cpu *cpu, uint32_t insn, const struct sve_op
     uint64_t v = op->arg ? cpu->vr[rn].d[0] : reg_zr(cpu, rn);
     union vreg *d = zd(cpu, insn);
 
-    for (unsigned i = nels(es) - 1; i > 0; i--)
+    for (unsigned i = nels(cpu, es) - 1; i > 0; i--)
         put(d, es, i, el(d, es, i - 1));
     put(d, es, 0, v);
     return STEP_OK;
@@ -176,16 +176,20 @@ static enum step_result dup_element(struct cpu *cpu, uint32_t insn, const struct
     es = (unsigned)__builtin_ctz(imm);
     index = imm >> (es + 1);
     if (es == 4) {                              /* 128-bit elements */
-        *zd(cpu, insn) = index ? (union vreg){ 0 } : n;
+        union vreg r = { 0 };
+
+        for (unsigned i = 0; i < nels(cpu, 3) && index < cpu->vl / 16; i++)
+            r.d[i] = n.d[2 * index + (i & 1)];
+        *zd(cpu, insn) = r;
         return STEP_OK;
     }
-    *zd(cpu, insn) = fill(es, index < nels(es) ? el(&n, es, index) : 0);
+    *zd(cpu, insn) = fill(cpu, es, index < nels(cpu, es) ? el(&n, es, index) : 0);
     return STEP_OK;
 }
 static enum step_result dup_register(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
     (void)op;
-    *zd(cpu, insn) = fill(bits(insn, 23, 22), reg_sp(cpu, bits(insn, 9, 5)));
+    *zd(cpu, insn) = fill(cpu, bits(insn, 23, 22), reg_sp(cpu, bits(insn, 9, 5)));
     return STEP_OK;
 }
 static enum step_result dup_immediate(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
@@ -195,7 +199,7 @@ static enum step_result dup_immediate(struct cpu *cpu, uint32_t insn, const stru
     (void)op;
     if (!es && sh)
         return STEP_UNDEF;
-    *zd(cpu, insn) = fill(es, (uint64_t)sext(bits(insn, 12, 5), 8) << (8 * sh));
+    *zd(cpu, insn) = fill(cpu, es, (uint64_t)sext(bits(insn, 12, 5), 8) << (8 * sh));
     return STEP_OK;
 }
 static enum step_result fdup(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
@@ -205,18 +209,18 @@ static enum step_result fdup(struct cpu *cpu, uint32_t insn, const struct sve_op
     (void)op;
     if (!es)
         return STEP_UNDEF;
-    *zd(cpu, insn) = fill(es, fp_expand_imm(fmt_of(es), bits(insn, 12, 5)));
+    *zd(cpu, insn) = fill(cpu, es, fp_expand_imm(fmt_of(es), bits(insn, 12, 5)));
     return STEP_OK;
 }
 static const struct sve_op dup_ops[] = { { "dup", { NULL } }, { NULL } };
 static const struct sve_op fdup_ops[] = { { "fdup", { NULL } }, { NULL } };
 
 /* Copy v into the active elements; the others are zeroed or kept. */
-static enum step_result copy(struct cpu *cpu, uint32_t insn, unsigned pg, uint64_t v, bool zeroing)
+static enum step_result copy(struct cpu *cpu, uint32_t insn, uint64_t pg, uint64_t v, bool zeroing)
 {
     unsigned es = bits(insn, 23, 22);
 
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         if (active(pg, es, i))
             put(zd(cpu, insn), es, i, v);
         else if (zeroing)
@@ -254,11 +258,11 @@ static const struct sve_op fcpy_ops[] = { { "fcpy", { NULL } }, { NULL } };
 
 static enum step_result sel_vectors(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = bits(insn, 23, 22), pg = cpu->p[bits(insn, 13, 10)];
+    uint64_t es = bits(insn, 23, 22), pg = cpu->p[bits(insn, 13, 10)];
     union vreg r = zm(cpu, insn), n = zn(cpu, insn);
 
     (void)op;
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         if (active(pg, es, i))
             put(&r, es, i, el(&n, es, i));
     *zd(cpu, insn) = r;
@@ -269,10 +273,10 @@ static const struct sve_op sel_ops[] = { { "sel", { NULL } }, { NULL } };
 /* MOVPRFX is an ordinary move here, which the architecture allows. */
 static enum step_result movprfx(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
-    unsigned es = op->arg ? bits(insn, 23, 22) : 3, pg = op->arg ? pg3(cpu, insn) : ALL_TRUE;
+    uint64_t es = op->arg ? bits(insn, 23, 22) : 3, pg = op->arg ? pg3(cpu, insn) : all_true(cpu);
     union vreg n = zn(cpu, insn);
 
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         if (active(pg, es, i))
             put(zd(cpu, insn), es, i, el(&n, es, i));
         else if (!bit(insn, 16))
@@ -291,7 +295,7 @@ static enum step_result index_series(struct cpu *cpu, uint32_t insn, const struc
     uint64_t start = op->arg & 1 ? reg_zr(cpu, rn) : (uint64_t)sext(rn, 5);
     uint64_t step = op->arg & 2 ? reg_zr(cpu, rm) : (uint64_t)sext(rm, 5);
 
-    for (unsigned i = 0; i < nels(es); i++)
+    for (unsigned i = 0; i < nels(cpu, es); i++)
         put(zd(cpu, insn), es, i, start + i * step);
     return STEP_OK;
 }
@@ -304,9 +308,9 @@ static const struct sve_op index_rr_ops[] = { { "index", { NULL }, 0, 3 }, { NUL
 static enum step_result adr(struct cpu *cpu, uint32_t insn, const struct sve_op *op)
 {
     unsigned es = op->arg ? 3 : 2 + bit(insn, 22);
-    union vreg r, n = zn(cpu, insn), m = zm(cpu, insn);
+    union vreg r = { 0 }, n = zn(cpu, insn), m = zm(cpu, insn);
 
-    for (unsigned i = 0; i < nels(es); i++) {
+    for (unsigned i = 0; i < nels(cpu, es); i++) {
         uint64_t v = el(&m, es, i);
 
         if (op->arg)
@@ -339,13 +343,13 @@ static enum step_result last(struct cpu *cpu, uint32_t insn, const struct sve_op
         v &= ones(8u << es);
     } else {
         if (op->arg & AFTER)
-            k = k + 1 == (int)nels(es) ? 0 : k + 1;
+            k = k + 1 == (int)nels(cpu, es) ? 0 : k + 1;
         else if (k < 0)
-            k = (int)nels(es) - 1;
+            k = (int)nels(cpu, es) - 1;
         v = el(&n, es, (unsigned)k);
     }
     if (op->arg & TO_VECTOR)
-        cpu->vr[rd] = fill(es, v);
+        cpu->vr[rd] = fill(cpu, es, v);
     else if (op->arg & TO_GPR)
         set_zr(cpu, rd, true, v);
     else
@@ -373,11 +377,13 @@ const struct sve_family sve_perm_families[] = {
     { "z_z_", rev, rev_ops }, { "z_z_", unpack, unpack_ops }, { "z_p_z_", compact, compact_ops },
     { "z_r_", insr, insr_r_ops }, { "z_v_", insr, insr_v_ops }, { "z_zi_", dup_element, dup_ops },
     { "z_r_b_", dup_register, dup_ops }, { "z_r_h_", dup_register, dup_ops },
-    { "z_r_s_", dup_register, dup_ops }, { "z_r_d_", dup_register, dup_ops }, { "z_i_", dup_immediate, dup_ops },
+    { "z_r_s_", dup_register, dup_ops },
+    { "z_r_d_", dup_register, dup_ops }, { "z_i_", dup_immediate, dup_ops },
     { "z_i_", fdup, fdup_ops }, { "z_p_i_", cpy_immediate, cpy_ops },
     { "z_o_i_", cpy_immediate, cpy_zero_ops }, { "z_p_i_", fcpy, fcpy_ops },
     { "z_p_r_b_", cpy_register, cpy_ops }, { "z_p_r_h_", cpy_register, cpy_ops },
-    { "z_p_r_s_", cpy_register, cpy_ops }, { "z_p_r_d_", cpy_register, cpy_ops }, { "z_p_v_", cpy_register, cpy_zero_ops },
+    { "z_p_r_s_", cpy_register, cpy_ops }, { "z_p_r_d_", cpy_register, cpy_ops },
+    { "z_p_v_", cpy_register, cpy_zero_ops },
     { "z_p_zz_", sel_vectors, sel_ops }, { "z_z_", movprfx, movprfx_ops },
     { "z_p_z_", movprfx, movprfx_pred_ops }, { "z_ii_", index_series, index_ii_ops },
     { "z_ri_", index_series, index_ri_ops }, { "z_ir_", index_series, index_ir_ops },

@@ -29,10 +29,12 @@ static uint64_t id_register(const struct cpu *cpu, unsigned key)
     case SR(3, 0, 0, 4, 0):         /* ID_AA64PFR0: CSV3 CSV2 DIT SVE RAS GIC SIMD FP ELs */
         return 1ull << 60 | 1ull << 56 | 1ull << 48 | 1ull << 32 | 1ull << 28 | 1ull << 24 | 1 << 20 |
                1 << 16 | (levels >= 3) << 12 | (levels >= 2) << 8 | 1 << 4 | 1;
-    case SR(3, 0, 0, 4, 1):         /* ID_AA64PFR1: MTE SSBS BT */
-        return 3 << 8 | 2 << 4 | 1;
+    case SR(3, 0, 0, 4, 1):         /* ID_AA64PFR1: SME MTE SSBS BT */
+        return 2 << 24 | 3 << 8 | 2 << 4 | 1;
     case SR(3, 0, 0, 4, 4):         /* ID_AA64ZFR0: I8MM SHA3 BF16 BitPerm AES SVE2 */
         return 1ull << 44 | 1ull << 32 | 1 << 20 | 1 << 16 | 2 << 4 | 1;
+    case SR(3, 0, 0, 4, 5):         /* ID_AA64SMFR0: SME2 I16I64 F64F64 I16I32 I8I32 F16F32 B16F32 BI32I32 F32F32 */
+        return 1ull << 56 | 15ull << 52 | 1ull << 48 | 5ull << 44 | 15ull << 36 | 15ull << 32;
     case SR(3, 0, 0, 5, 0):         /* ID_AA64DFR0: two breakpoints, two watchpoints */
         return 1 << 20 | 1 << 12 | 6;
     case SR(3, 0, 0, 6, 0):         /* ID_AA64ISAR0 */
@@ -135,6 +137,9 @@ static uint64_t *plain_register(struct cpu *cpu, unsigned key)
     case SR_BANKED(1, 0, 1): return &cpu->actlr[el];
     case SR(3, 0, 1, 0, 2): return &cpu->cpacr;
     case SR_BANKED(1, 2, 0): return &cpu->zcr[el];
+    case SR_BANKED(1, 2, 6): return &cpu->smcr[el];
+    case SR(3, 4, 1, 2, 5): return &cpu->smprimap;
+    case SR(3, 3, 13, 0, 5): return &cpu->tpidr2;
     case SR(3, 0, 1, 0, 5): return &cpu->rgsr;
     case SR(3, 0, 1, 0, 6): return &cpu->gcr;
     case SR_BANKED(5, 6, 0): return &cpu->tfsr[el];
@@ -250,6 +255,8 @@ static bool read_register(struct cpu *cpu, unsigned key, uint64_t *v)
     case SR(3, 1, 0, 0, 0): *v = cache_size(cpu->csselr); break;    /* CCSIDR */
     case SR(3, 1, 0, 0, 1): *v = 3 << 24 | 4 << 6 | 4 << 3 | 3; break;  /* CLIDR */
     case SR(3, 1, 0, 0, 4): *v = 4; break;                          /* GMID: 64 bytes */
+    case SR(3, 1, 0, 0, 6): *v = 0x41000000; break;                 /* SMIDR */
+    case SR(3, 0, 1, 2, 4): *v = 0; break;                          /* SMPRI */
     case SR(3, 1, 0, 0, 7): *v = 0; break;                          /* AIDR */
     /* CTR: caches need no maintenance for coherence (DIC, IDC); 64-byte lines. */
     case SR(3, 3, 0, 0, 1): *v = 1u << 31 | 3 << 28 | 4 << 24 | 4 << 20 | 4 << 16 | 3 << 14 | 4; break;
@@ -265,6 +272,7 @@ static bool read_register(struct cpu *cpu, unsigned key, uint64_t *v)
     case SR(3, 0, 4, 2, 4): *v = (uint64_t)cpu->uao << 23; break;
     case SR(3, 3, 4, 2, 0): *v = cpu_pack_pstate(cpu) & 0xf0000000; break;
     case SR(3, 3, 4, 2, 1): *v = cpu->daif << 6; break;
+    case SR(3, 3, 4, 2, 2): *v = cpu->sm | (uint64_t)cpu->za_on << 1; break;    /* SVCR */
     case SR(3, 3, 4, 2, 5): *v = (uint64_t)cpu->dit << 24; break;
     case SR(3, 3, 4, 2, 6): *v = (uint64_t)cpu->ssbs << 12; break;
     case SR(3, 3, 4, 2, 7): *v = (uint64_t)cpu->tco << 25; break;
@@ -318,7 +326,11 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
     }
     p = plain_register(cpu, key);
     if (p) {
-        *p = p >= cpu->zcr && p < cpu->zcr + 4 ? v & 15 : v;
+        if (p >= cpu->zcr && p < cpu->zcr + 4)
+            v &= 15;
+        else if (p >= cpu->smcr && p < cpu->smcr + 4)
+            v &= 15 | 1 << 30;                              /* LEN, EZT0 */
+        *p = v;
         if (p == &cpu->cntvoff)
             machine_update_timers(cpu);
         return true;
@@ -346,6 +358,8 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
         cpu->v = v >> 28 & 1;
         break;
     case SR(3, 3, 4, 2, 1): cpu->daif = v >> 6 & 0xf; break;
+    case SR(3, 3, 4, 2, 2): sme_set_mode(cpu, v & 1, v >> 1 & 1); break;
+    case SR(3, 0, 1, 2, 4): break;
     case SR(3, 3, 4, 2, 5): cpu->dit = v >> 24 & 1; break;
     case SR(3, 3, 4, 2, 6): cpu->ssbs = v >> 12 & 1; break;
     case SR(3, 3, 4, 2, 7): cpu->tco = v >> 25 & 1; break;
@@ -370,6 +384,7 @@ static bool el0_allowed(struct cpu *cpu, unsigned key, bool read)
     case SR(3, 3, 0, 0, 1): return sctlr & SCTLR_UCT;
     case SR(3, 3, 4, 2, 1): return sctlr & SCTLR_UMA;
     case SR(3, 3, 13, 0, 3): return read;
+    case SR(3, 3, 13, 0, 5): return sctlr >> 60 & 1;        /* EnTP2 */
     case SR(3, 3, 14, 0, 0): return read && (cntkctl & 3);
     case SR(3, 3, 14, 0, 1): return cntkctl & 1;
     case SR(3, 3, 14, 0, 2): return cntkctl & 2;
@@ -552,6 +567,15 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
         return STEP_TRAP;
     if ((key & ~(7u << 11)) == SR(3, 0, 1, 2, 0) && !sve_enabled(cpu, true))    /* ZCR_ELx */
         return STEP_TRAP;
+
+    if (((key & ~(7u << 11)) == SR(3, 0, 1, 2, 6) || key == SR(3, 3, 4, 2, 2)) &&   /* SMCR_ELx, SVCR */
+        !sme_enabled(cpu, SME_REGISTERS))
+        return STEP_TRAP;
+    if ((key == SR(3, 0, 1, 2, 4) || key == SR(3, 4, 1, 2, 5)) &&                   /* SMPRI, SMPRIMAP */
+        !sme_enabled(cpu, SME_PRIORITY))
+        return STEP_TRAP;
+    if (key == SR(3, 3, 13, 0, 5) && cpu->m->start_el >= 3 && cpu->el < 3 && !(cpu->scr >> 41 & 1))
+        return sysreg_trap(cpu, insn, 3);
 
     if (read) {
         ok = read_register(cpu, key, &v);
@@ -739,6 +763,13 @@ static enum step_result pstate_op(struct cpu *cpu, uint32_t insn)
         if (imm > 1)
             return STEP_UNDEF;
         cpu->dit = imm;
+        break;
+    case 3 << 3 | 3:                        /* SMSTART, SMSTOP */
+        if (!(imm & 6) || (imm & 8))
+            return STEP_UNDEF;
+        if (!sme_enabled(cpu, SME_REGISTERS))
+            return STEP_TRAP;
+        sme_set_mode(cpu, imm & 2 ? imm & 1 : cpu->sm, imm & 4 ? imm & 1 : cpu->za_on);
         break;
     case 3 << 3 | 4:                        /* TCO */
         if (imm > 1)

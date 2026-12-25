@@ -12,7 +12,7 @@ enum {
     SMCCC_VERSION = 0x80000000, PSCI_VERSION = 0x84000000, CPU_SUSPEND_32 = 0x84000001,
     CPU_OFF = 0x84000002, CPU_ON_32 = 0x84000003, AFFINITY_INFO_32 = 0x84000004,
     MIGRATE_INFO_TYPE = 0x84000006, SYSTEM_OFF = 0x84000008, SYSTEM_RESET = 0x84000009,
-    PSCI_FEATURES = 0x8400000a,
+    PSCI_FEATURES = 0x8400000a, SME_SYNC = 0x81000010,
 };
 #define CALL_64 0x40000000u     /* set in the 64-bit variants of a function ID */
 
@@ -94,6 +94,15 @@ enum step_result psci_call(struct cpu *cpu)
     }
     case MIGRATE_INFO_TYPE:
         result = 2;                     /* no trusted OS that needs migrating */
+        break;
+    case SME_SYNC:
+        /*
+         * The workaround for C1-Pro erratum 4193714 waits for SME accesses that TLB
+         * maintenance missed. That does not happen here, but Android's hypervisor
+         * does not start without this call.
+         */
+        if (m->board->firmware_smc)
+            result = PSCI_SUCCESS;
         break;
     case SYSTEM_OFF: case SYSTEM_RESET:
         if (m->verbose)

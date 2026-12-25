@@ -327,6 +327,35 @@ bool fp_enabled(struct cpu *cpu)
     return false;
 }
 
+/*
+ * An Advanced SIMD instruction that streaming mode lacks. Reserved encodings are still
+ * undefined, which only running it tells.
+ */
+static enum step_result illegal_simd(struct cpu *cpu, uint32_t insn)
+{
+    union vreg vr[32];
+    uint64_t x[31], pc = cpu->pc;
+    uint32_t flags = cpu->fp.flags;
+    bool n = cpu->n, z = cpu->z, c = cpu->c, v = cpu->v;
+    enum step_result res;
+
+    memcpy(vr, cpu->vr, sizeof(vr));
+    memcpy(x, cpu->x, sizeof(x));
+    if ((insn & 0x5e000000) == 0x1e000000 && !bit(insn, 30))
+        res = exec_fp_scalar(cpu, insn);        /* FJCVTZS */
+    else if ((res = exec_simd(cpu, insn)) == STEP_UNDEF)
+        res = exec_crypto(cpu, insn);
+    memcpy(cpu->vr, vr, sizeof(vr));
+    memcpy(cpu->x, x, sizeof(x));
+    cpu->pc = pc;
+    cpu->fp.flags = flags;
+    cpu->n = n;
+    cpu->z = z;
+    cpu->c = c;
+    cpu->v = v;
+    return res == STEP_UNDEF ? STEP_UNDEF : sme_illegal(cpu);
+}
+
 enum step_result cpu_decode_exec(struct cpu *cpu, uint32_t insn)
 {
     enum step_result res;
@@ -348,14 +377,18 @@ enum step_result cpu_decode_exec(struct cpu *cpu, uint32_t insn)
     case 0x7: case 0xf:
         if (!fp_enabled(cpu))
             return STEP_TRAP;
+        if (cpu->sm && !sme_simd_allowed(insn))
+            return illegal_simd(cpu, insn);
         if ((insn & 0x5e000000) == 0x1e000000 && !bit(insn, 30))
             return exec_fp_scalar(cpu, insn);
         res = exec_simd(cpu, insn);
         return res == STEP_UNDEF ? exec_crypto(cpu, insn) : res;
     case 0x2:
         return exec_sve(cpu, insn);
+    case 0x0:                               /* SME */
+        return bit(insn, 31) ? exec_sve(cpu, insn) : STEP_UNDEF;
     default:
-        return STEP_UNDEF;                  /* reserved, SME */
+        return STEP_UNDEF;
     }
 }
 

@@ -102,6 +102,12 @@ static inline bool cond_holds(const struct cpu *cpu, unsigned cond)
     return (cond & 1) ? !r : r;
 }
 
+/* Write V<r>, the low 128 bits of Z<r>, which clears the rest. */
+static inline void set_v(struct cpu *cpu, unsigned r, const union vreg *v)
+{
+    cpu->vr[r] = (union vreg){ .d = { v->d[0], v->d[1] } };
+}
+
 /* Raise a synchronous exception with this syndrome. */
 static inline enum step_result trap(struct cpu *cpu, unsigned ec, uint32_t iss)
 {
@@ -113,7 +119,7 @@ enum {
     EC_UNKNOWN = 0x00, EC_WFX = 0x01, EC_FP = 0x07, EC_PAUTH = 0x09, EC_BTI = 0x0d, EC_ILLEGAL = 0x0e, EC_SVC = 0x15,
     EC_HVC = 0x16, EC_SMC = 0x17, EC_SYSREG = 0x18, EC_SVE = 0x19, EC_IABT_LOWER = 0x20, EC_IABT = 0x21,
     EC_PC_ALIGN = 0x22, EC_DABT_LOWER = 0x24, EC_DABT = 0x25, EC_SP_ALIGN = 0x26,
-    EC_PACFAIL = 0x1c, EC_MOPS = 0x27, EC_SERROR = 0x2f, EC_BRK = 0x3c,
+    EC_PACFAIL = 0x1c, EC_SME = 0x1d, EC_MOPS = 0x27, EC_SERROR = 0x2f, EC_BRK = 0x3c,
 };
 
 /* SCTLR_ELx bits. */
@@ -201,7 +207,19 @@ enum step_result exec_dp_imm(struct cpu *cpu, uint32_t insn);
 enum step_result exec_dp_reg(struct cpu *cpu, uint32_t insn);
 enum step_result exec_branch_sys(struct cpu *cpu, uint32_t insn);
 enum step_result exec_ldst(struct cpu *cpu, uint32_t insn);
-enum step_result exec_sve(struct cpu *cpu, uint32_t insn);
+enum step_result exec_sve(struct cpu *cpu, uint32_t insn);     /* and SME */
+
+/* sme.c */
+enum sme_need { SME_REGISTERS, SME_ACCESS, SME_STREAMING = 1 << 2, SME_ZA = 1 << 3, SME_ZT0 = 1 << 4,
+                SME_PRIORITY = 1 << 5 };
+/* Is SME usable at this exception level, in the needed mode? If not, a trap is set up. */
+bool sme_enabled(struct cpu *cpu, unsigned need);
+/* Is an Advanced SIMD instruction legal in streaming mode? */
+bool sme_simd_allowed(uint32_t insn);
+enum step_result sme_illegal(struct cpu *cpu);
+/* Change PSTATE.SM and ZA. */
+void sme_set_mode(struct cpu *cpu, bool sm, bool za);
+unsigned sme_length(const struct cpu *cpu);     /* bytes in a streaming vector */
 
 /*
  * CPACR_EL1, CPTR_EL2 and CPTR_EL3 can trap FP and SIMD: false, with the trap

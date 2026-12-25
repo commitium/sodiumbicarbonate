@@ -19,11 +19,14 @@ enum step_result {
     STEP_FATAL,     /* emulator cannot continue; message already printed */
 };
 
+#define MAX_VL 64       /* bytes in the longest vector */
+
+/* A Z register. The lowest 16 bytes are the V register. */
 union vreg {
-    uint64_t d[2];
-    uint32_t s[4];
-    uint16_t h[8];
-    uint8_t b[16];
+    uint64_t d[MAX_VL / 8];
+    uint32_t s[MAX_VL / 4];
+    uint16_t h[MAX_VL / 2];
+    uint8_t b[MAX_VL];
 };
 
 /* Fault status codes, without the level where there is one. */
@@ -98,8 +101,14 @@ struct cpu {
     bool yield;                 /* end this core's turn */
 
     union vreg vr[32];
-    uint16_t p[16], ffr;     /* SVE predicates, a bit for each byte */
+    uint64_t p[16], ffr;    /* SVE predicates, a bit for each byte */
+    unsigned vl;            /* vector length in bytes, set for each SVE instruction */
     uint64_t zcr[4];
+
+    /* SME. In streaming mode (sm), vectors have the length that SMCR_ELx gives. */
+    bool sm, za_on;                     /* PSTATE.SM and PSTATE.ZA */
+    uint64_t smcr[4], smprimap, tpidr2;
+    union vreg za[MAX_VL], zt0;         /* rows of the matrix, and the lookup table */
     struct fp_state fp;     /* FPSR flags and decoded FPCR */
     uint32_t fpcr;
 

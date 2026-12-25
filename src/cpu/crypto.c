@@ -73,7 +73,7 @@ static enum step_result aes(struct cpu *cpu, uint32_t insn)
     } else {                                /* AESMC, AESIMC */
         r = mix_columns(n, op & 1 ? inv_mix : mix);
     }
-    cpu->vr[rd] = r;
+    set_v(cpu, rd, &r);
     cpu->pc += 4;
     return STEP_OK;
 }
@@ -164,7 +164,7 @@ static enum step_result sha_3reg(struct cpu *cpu, uint32_t insn)
     default:
         return STEP_UNDEF;
     }
-    cpu->vr[rd] = r;
+    set_v(cpu, rd, &r);
     cpu->pc += 4;
     return STEP_OK;
 }
@@ -197,7 +197,7 @@ static enum step_result sha_2reg(struct cpu *cpu, uint32_t insn)
     default:
         return STEP_UNDEF;
     }
-    cpu->vr[rd] = r;
+    set_v(cpu, rd, &r);
     cpu->pc += 4;
     return STEP_OK;
 }
@@ -249,7 +249,7 @@ static enum step_result crypto_ce(struct cpu *cpu, uint32_t insn)
     } else {
         return STEP_UNDEF;                              /* SM3 and SM4 are absent */
     }
-    cpu->vr[rd] = r;
+    set_v(cpu, rd, &r);
     cpu->pc += 4;
     return STEP_OK;
 }

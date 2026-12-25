@@ -437,6 +437,39 @@ static uint64_t step(enum fp_format f, uint64_t a, uint64_t b, bool sqrt, struct
     return muladd(f, nc, na, nb, sqrt, st);
 }
 
+uint64_t fp_dot_h(uint64_t acc, uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1,
+                  struct fp_state *st)
+{
+    uint64_t v[4] = { a0, a1, b0, b1 }, d[4], p, sum;
+    enum fp_round rm = st->rm;
+    bool ahp = st->ahp, zeros;
+
+    st->ahp = false;
+    for (unsigned quiet = 0; quiet < 2; quiet++)        /* signalling NaNs come first */
+        for (unsigned i = 0; i < 4; i++)
+            if ((v[i] & 0x7fff) > 0x7c00 && (v[i] >> 9 & 1) == quiet) {
+                sum = fp_convert(FP_SINGLE, FP_HALF, v[i], st);
+                goto add;
+            }
+    for (unsigned i = 0; i < 4; i++) {
+        if (st->fz16 && !(v[i] & 0x7c00))
+            v[i] &= 0x8000;
+        d[i] = fp_convert(FP_DOUBLE, FP_HALF, v[i], st);
+    }
+    /* A product is exact. Rounding their sum to odd does not disturb the next rounding. */
+    p = fp_mul(FP_DOUBLE, d[0], d[2], st);
+    zeros = !(p << 1) && (!(d[1] << 1) || !(d[3] << 1));
+    st->rm = RM_ODD;
+    sum = fp_muladd(FP_DOUBLE, p, d[1], d[3], st);
+    st->rm = rm;
+    if (rm == RM_MINUS && !(sum << 1) && !(zeros && !(p >> 63) && !((d[1] ^ d[3]) >> 63)))
+        sum = 1ull << 63;
+    sum = fp_convert(FP_SINGLE, FP_DOUBLE, sum, st);
+add:
+    st->ahp = ahp;
+    return fp_add(FP_SINGLE, acc, sum, st);
+}
+
 uint64_t fp_recps(enum fp_format f, uint64_t a, uint64_t b, struct fp_state *st)
 {
     return step(f, a, b, false, st);

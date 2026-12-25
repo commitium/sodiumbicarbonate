@@ -162,4 +162,7 @@ static inline void fcmla(struct cpu *cpu, enum fp_format f, unsigned rot, uint64
     *im = fp_muladd(f, *im, a, b2, &cpu->fp);
 }
 
+/* acc + a[0] * b[0] + a[1] * b[1] on BFloat16 (simd.c). */
+uint32_t bf_dot(uint32_t acc, const uint16_t *a, const uint16_t *b);
+
 #endif

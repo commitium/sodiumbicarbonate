@@ -7,7 +7,7 @@
 
 /* What the name of an encoding says about an access. */
 struct sve_access {
-    enum { ELEMENTS, BROADCAST, WHOLE_VECTOR, WHOLE_PREDICATE, PREFETCH } what;
+    enum { ELEMENTS, BROADCAST, QUADWORD, WHOLE_VECTOR, WHOLE_PREDICATE, PREFETCH } what;
     enum { BASE_IMM, BASE_REG, VECTOR_IMM, VECTOR_REG, BASE_VECTOR } address;
     enum { FAULTING, FIRST_FAULT, NON_FAULT } fault;
     bool store, sign;
@@ -44,8 +44,8 @@ const struct sve_access *sve_parse_access(const char *name)
         a->fault = *p == 'f' ? FIRST_FAULT : NON_FAULT;
     p += strcspn(p, "1234");
     a->regs = (unsigned)(*p++ - '0');
-    if (*p == 'r') {                /* LD1RQ equals LD1 when a vector is one quadword */
-        a->what = p[1] == 'q' ? ELEMENTS : BROADCAST;
+    if (*p == 'r') {
+        a->what = p[1] == 'q' ? QUADWORD : BROADCAST;
         p += p[1] == 'q' ? 2 : 1;
     }
     if (*p == 's') {
@@ -81,7 +81,7 @@ const struct sve_access *sve_parse_access(const char *name)
 /* LDR and STR of a whole register. */
 static enum step_result whole(struct cpu *cpu, uint32_t insn, const struct sve_access *a)
 {
-    unsigned rn = bits(insn, 9, 5), size = a->what == WHOLE_VECTOR ? SVE_BYTES : SVE_BYTES / 8;
+    unsigned rn = bits(insn, 9, 5), size = a->what == WHOLE_VECTOR ? cpu->vl : cpu->vl / 8;
     void *reg = a->what == WHOLE_VECTOR ? (void *)&cpu->vr[bits(insn, 4, 0)]
                                         : (void *)&cpu->p[bits(insn, 3, 0)];
     uint64_t addr;
@@ -97,11 +97,9 @@ static enum step_result whole(struct cpu *cpu, uint32_t insn, const struct sve_a
     return STEP_OK;
 }
 
-/* Could anything stop a store to these elements? Then nothing should be written. */
-static bool can_store(struct cpu *cpu, const uint64_t *addr, unsigned pg, unsigned es,
-                      unsigned size)
+bool sve_can_store(struct cpu *cpu, const uint64_t *addr, uint64_t pg, unsigned es, unsigned size)
 {
-    for (unsigned i = 0; i < nels(es); i++) {
+    for (unsigned i = 0; i < nels(cpu, es); i++) {
         uint64_t next_page = (addr[i] | 4095) + 1;
 
         if (!active(pg, es, i))
@@ -131,11 +129,11 @@ static bool speculative_ok(struct cpu *cpu, uint64_t addr, unsigned size)
 
 enum step_result sve_memory(struct cpu *cpu, uint32_t insn, const struct sve_access *a)
 {
-    unsigned es = a->es < 0 ? bits(insn, 22, 21) : (unsigned)a->es, n = nels(es);
+    unsigned es = a->es < 0 ? bits(insn, 22, 21) : (unsigned)a->es, n = a->what == QUADWORD ? 16u >> es : nels(cpu, es);
     unsigned rn = bits(insn, 9, 5), rm = bits(insn, 20, 16), rt = bits(insn, 4, 0);
-    unsigned pg = pg3(cpu, insn) & element_mask(es), size = 1u << a->msz;
-    int first = sve_first_active(pg, es);
-    uint64_t addr[16], base = 0;
+    uint64_t pg = pg3(cpu, insn) & element_mask(es), size = 1u << a->msz;
+    int first = sve_first_active(a->what == QUADWORD ? pg & 0xffff : pg, es);
+    uint64_t addr[MAX_VL], base = 0;
     union vreg data[4] = { 0 };
 
     if (a->address == BASE_REG && rm == 31 && a->fault != FIRST_FAULT)
@@ -194,7 +192,7 @@ enum step_result sve_memory(struct cpu *cpu, uint32_t insn, const struct sve_acc
     }
 
     if (a->store) {
-        if (!can_store(cpu, addr, pg, es, a->regs * size))
+        if (!sve_can_store(cpu, addr, pg, es, a->regs * size))
             return STEP_FAULT;
         for (unsigned i = 0; i < n; i++)
             for (unsigned r = 0; active(pg, es, i) && r < a->regs; r++) {
@@ -215,12 +213,15 @@ enum step_result sve_memory(struct cpu *cpu, uint32_t insn, const struct sve_acc
                 !mem_load(cpu, addr[i] + r * size, size, &v, cpu->idx)) {
                 if (must)
                     return STEP_FAULT;
-                cpu->ffr &= (uint16_t)((1u << (i << es)) - 1);
+                cpu->ffr &= ones(i << es);
                 goto loaded;                    /* the other elements are zero */
             }
             put(&data[r], es, i, a->sign ? (uint64_t)sext(v, 8 * size) : v);
         }
 loaded:
+    if (a->what == QUADWORD)
+        for (unsigned i = 2; i < nels(cpu, 3); i++)
+            data[0].d[i] = data[0].d[i & 1];
     for (unsigned r = 0; r < a->regs; r++)
         cpu->vr[(rt + r) % 32] = data[r];
     return STEP_OK;
