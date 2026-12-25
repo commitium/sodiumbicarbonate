@@ -7,7 +7,7 @@ struct walk {
     uint64_t pa;
     unsigned lg_size;
     bool r, w, x;
-    bool normal, global;
+    bool normal, global, guarded;
     bool clean;             /* writable, but the dirty state is not yet set */
     uint8_t attr;           /* as in MAIR_ELx */
     uint8_t share;          /* 0 none, 2 outer, 3 inner */
@@ -285,6 +285,7 @@ static bool walk_stage1(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_
     w->normal = w->attr >> 4 != 0;
     /* Device and Non-cacheable memory is always outer shareable. */
     w->share = !w->normal || w->attr == 0x44 ? 2 : desc >> 8 & 3;
+    w->guarded = desc >> 50 & 1;
     w->global = el != 1 || !(desc >> 11 & 1);
 
     ap = desc >> 6 & 3;
@@ -430,6 +431,7 @@ static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
     e->host = bus_ram_ptr(cpu->bus, w.pa, 4096);
     e->normal = w.normal;
     e->global = w.global;
+    e->guarded = w.guarded;
     e->large = w.lg_size > 12;
     if (e->large)
         cpu->tlb_large[va >> 55 & 1] = true;

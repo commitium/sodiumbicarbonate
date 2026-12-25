@@ -5,8 +5,8 @@ Tensor G6 (Pixel 11). See [plan.md](plan.md) for the milestones.
 
 **Status: M5.** All A64 integer, atomic,
 floating-point and Advanced SIMD instructions up to the Armv8.8/9.3 baseline
-are implemented, except pointer authentication, memory tagging, SVE, SME, SM3
-and SM4. Exception levels EL0 to EL3 and both stages of the MMU are
+are implemented, plus pointer authentication (QARMA3) and BTI. Memory tagging,
+SVE, SME, SM3 and SM4 are missing. Exception levels EL0 to EL3 and both stages of the MMU are
 tested against QEMU too, as are the GICv3 (without LPIs), timers, PSCI and
 seven cores running together. It boots Linux to a shell on all seven cores.
 

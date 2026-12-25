@@ -5,7 +5,7 @@ emu=$1 qemu=$2 elf=$3 level=${4:-1} cores=${5:-1} machine=virt,gic-version=3
 [ "$level" -ge 2 ] && machine=$machine,virtualization=on
 [ "$level" -ge 3 ] && machine=$machine,secure=on
 a=$(timeout 60 "$emu" -e "$level" -s "$cores" -n 1000000000 "$elf") ; sa=$?
-b=$(timeout 60 "$qemu" -M "$machine" -cpu max -smp "$cores" -nographic -semihosting -kernel "$elf" </dev/null); sb=$?
+b=$(timeout 60 "$qemu" -M "$machine" -cpu max,pauth-qarma3=on -smp "$cores" -nographic -semihosting -kernel "$elf" </dev/null); sb=$?
 b=$(printf '%s' "$b" | tr -d '\r')
 if [ "$sa" != "$sb" ] || [ "$a" != "$b" ]; then
     echo "MISMATCH: g6emu status $sa, qemu status $sb"

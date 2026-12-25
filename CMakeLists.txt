@@ -22,6 +22,7 @@ add_library(g6core STATIC
   src/cpu/dp_imm.c
   src/cpu/dp_reg.c
   src/cpu/branch.c
+  src/cpu/pauth.c
   src/cpu/sysreg.c
   src/cpu/ldst.c
   src/cpu/mops.c

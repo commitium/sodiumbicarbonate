@@ -15,7 +15,7 @@ NO_REG = 99
 # Not data processing or memory access: covered by the system tests and Linux.
 SKIP = re.compile(r"^(B|BC|BL|BR|BLR|RET|CBN?Z|TBN?Z|ERET|SVC|HVC|SMC|HLT|BRK|DCPS\d|DRPS|MSR|"
                   r"MRS|SYSL?|HINT|WF[EI]T?|YIELD|SEVL?|ESB|TSB|CSDB|PSB|CLRBHB|TCANCEL|"
-                  r"NOP|DGH|UDF|BTI|SMSTART|GCS\w*|STSHH|SHUH|CHKFEAT)_")
+                  r"NOP|DGH|UDF|BTI|SMSTART|BL?RA[AB]Z?|E?RETA[AB]|GCS\w*|STSHH|SHUH|CHKFEAT)_")
 
 
 def load_table(path):
@@ -102,6 +102,8 @@ class Memory:
             offset = bits(insn, 21, 10) << scale
             return insn, [(rn, ("ptr", SCRATCH_MID - offset if rn != 31 or offset % 16 == 0
                                 else SCRATCH_MID - offset // 16 * 16))]
+        if insn & 0xff200c00 == 0xf8200c00 and rt == rn:             # LDRAA with writeback
+            return None
         if insn & 0x3b200000 == 0x38000000 and bits(insn, 10, 10):   # pre/post index
             if not simd and rt == rn:
                 return None

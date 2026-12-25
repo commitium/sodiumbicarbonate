@@ -61,6 +61,11 @@ struct tlb_entry {
     bool normal;            /* unaligned accesses allowed */
     bool global;
     bool large;             /* came from a block mapping */
+    bool guarded;           /* BTI applies to code in this page */
+};
+
+struct pauth_key {
+    uint64_t lo, hi;
 };
 
 /* Translation contexts with separate TLBs. */
@@ -75,6 +80,7 @@ struct cpu {
     /* Instruction fetch window: one page. */
     uint64_t fetch_va;
     const uint8_t *fetch_host;
+    bool fetch_guarded;
 
     bool irq_line, fiq_line;    /* driven by the interrupt controller */
     bool waiting;               /* in WFI */
@@ -90,6 +96,7 @@ struct cpu {
     bool spsel;
     unsigned daif;          /* D = 8, A = 4, I = 2, F = 1 */
     bool pan, uao, dit, ssbs, ss, il;
+    unsigned btype;         /* how the last instruction branched here, for BTI */
     enum mmu_idx idx;       /* derived: context for normal data accesses */
 
     /* Registers banked by exception level; index 0 is only used by some. */
@@ -102,6 +109,8 @@ struct cpu {
     uint64_t cntkctl, cnthctl, cntvoff, cntps_ctl, cntps_cval;
     uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval, cnthp_ctl, cnthp_cval;
     uint64_t midr, mpidr;
+
+    struct pauth_key pauth_keys[5];     /* by enum pauth_kind */
 
     /* Exclusive monitor. Success requires memory to still hold the value. */
     bool excl_valid;

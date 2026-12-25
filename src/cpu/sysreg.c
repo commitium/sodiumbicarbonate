@@ -29,8 +29,8 @@ static uint64_t id_register(const struct cpu *cpu, unsigned key)
     case SR(3, 0, 0, 4, 0):         /* ID_AA64PFR0: CSV3 CSV2 DIT RAS GIC SIMD FP ELs */
         return 1ull << 60 | 1ull << 56 | 1ull << 48 | 1ull << 28 | 1ull << 24 | 1 << 20 |
                1 << 16 | (levels >= 3) << 12 | (levels >= 2) << 8 | 1 << 4 | 1;
-    case SR(3, 0, 0, 4, 1):         /* ID_AA64PFR1: SSBS */
-        return 2 << 4;
+    case SR(3, 0, 0, 4, 1):         /* ID_AA64PFR1: SSBS BT */
+        return 2 << 4 | 1;
     case SR(3, 0, 0, 5, 0):         /* ID_AA64DFR0: two breakpoints, two watchpoints */
         return 1 << 20 | 1 << 12 | 6;
     case SR(3, 0, 0, 6, 0):         /* ID_AA64ISAR0 */
@@ -39,8 +39,8 @@ static uint64_t id_register(const struct cpu *cpu, unsigned key)
     case SR(3, 0, 0, 6, 1):         /* ID_AA64ISAR1 */
         return 1ull << 56 | 1ull << 52 | 1ull << 48 | 1ull << 44 | 1ull << 36 | 1ull << 32 |
                2 << 20 | 1 << 16 | 1 << 12 | 2;
-    case SR(3, 0, 0, 6, 2):         /* ID_AA64ISAR2: BC MOPS WFxT */
-        return 1 << 20 | 1 << 16 | 2;
+    case SR(3, 0, 0, 6, 2):         /* ID_AA64ISAR2: BC MOPS APA3 GPA3 WFxT */
+        return 1 << 20 | 1 << 16 | 5 << 12 | 1 << 8 | 2;
     case SR(3, 0, 0, 7, 0):         /* ID_AA64MMFR0: 4K, 16K, 64K, 16-bit ASID, 48-bit PA */
         return 1 << 20 | 2 << 4 | 5;
     case SR(3, 0, 0, 7, 1):         /* ID_AA64MMFR1: ETS XNX PAN LO HPDS VMID HAFDBS */
@@ -96,11 +96,28 @@ static bool find_timer(struct cpu *cpu, unsigned key, struct timer *t)
     return true;
 }
 
+static uint64_t *pauth_key_half(struct cpu *cpu, unsigned key)
+{
+    struct pauth_key *k;
+
+    if (key >= SR(3, 0, 2, 1, 0) && key <= SR(3, 0, 2, 1, 3))
+        k = &cpu->pauth_keys[PAUTH_IA + (key >> 1 & 1)];
+    else if (key >= SR(3, 0, 2, 2, 0) && key <= SR(3, 0, 2, 2, 3))
+        k = &cpu->pauth_keys[PAUTH_DA + (key >> 1 & 1)];
+    else if (key == SR(3, 0, 2, 3, 0) || key == SR(3, 0, 2, 3, 1))
+        k = &cpu->pauth_keys[PAUTH_GA];
+    else
+        return NULL;
+    return key & 1 ? &k->hi : &k->lo;
+}
+
 /* Registers that simply hold a value. */
 static uint64_t *plain_register(struct cpu *cpu, unsigned key)
 {
     unsigned el = bank_of(key);
 
+    if (pauth_key_half(cpu, key))
+        return pauth_key_half(cpu, key);
     switch (key) {
     case SR_BANKED(1, 0, 1): return &cpu->actlr[el];
     case SR(3, 0, 1, 0, 2): return &cpu->cpacr;
@@ -436,6 +453,12 @@ static enum step_result move_register(struct cpu *cpu, uint32_t insn)
             return STEP_UNDEF;
     if (fp_control_trap(cpu, key))
         return sysreg_trap(cpu, insn, fp_control_trap(cpu, key));
+    if (pauth_key_half(cpu, key)) {
+        if (cpu->m->start_el >= 2 && cpu->el < 2 && !(cpu->hcr & HCR_APK))
+            return sysreg_trap(cpu, insn, 2);
+        if (cpu->m->start_el >= 3 && cpu->el < 3 && !(cpu->scr & SCR_APK))
+            return sysreg_trap(cpu, insn, 3);
+    }
     if (cpu->m->start_el >= 2 && cpu->el < 2 && (cpu->hcr & register_traps(key, read)))
         return sysreg_trap(cpu, insn, 2);
     if (cpu->m->start_el >= 2 && cpu->el < 2) {     /* physical timer traps to EL2 */
@@ -664,7 +687,8 @@ enum step_result exec_system(struct cpu *cpu, uint32_t insn)
             return wait_event(cpu, 1, 31);
         if (hint == 3)
             return wait_event(cpu, 0, 31);
-        cpu->yield = hint == 1;                         /* YIELD; the rest are NOPs */
+        cpu->yield = hint == 1;                         /* YIELD */
+        return pauth_hint(cpu, hint);                   /* or nothing at all */
     } else if ((insn & 0xffffffc0) == 0xd5031000) {     /* WFET, WFIT */
         return wait_event(cpu, 2 | !bit(insn, 5), rt);
     } else if ((insn & 0xfffff01f) == 0xd503301f) {

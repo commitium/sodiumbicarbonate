@@ -77,6 +77,8 @@ foreach(seed 1 2 3 4)
   guest_test(gic${seed})
 endforeach()
 
+guest_c_program(pauth pauth.c)
+guest_test(pauth)
 guest_c_program(multicore multicore.c)
 guest_test(multicore 1 7)
 

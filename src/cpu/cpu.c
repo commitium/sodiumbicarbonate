@@ -76,13 +76,13 @@ uint32_t cpu_pack_pstate(const struct cpu *cpu)
     return (uint32_t)cpu->n << 31 | (uint32_t)cpu->z << 30 | (uint32_t)cpu->c << 29 |
            (uint32_t)cpu->v << 28 | (uint32_t)cpu->dit << 24 | (uint32_t)cpu->uao << 23 |
            (uint32_t)cpu->pan << 22 | (uint32_t)cpu->ss << 21 | (uint32_t)cpu->il << 20 |
-           (uint32_t)cpu->ssbs << 12 | cpu->daif << 6 | cpu->el << 2 | cpu->spsel;
+           (uint32_t)cpu->ssbs << 12 | cpu->btype << 10 | cpu->daif << 6 | cpu->el << 2 | cpu->spsel;
 }
 
-enum step_result cpu_eret(struct cpu *cpu)
+enum step_result cpu_eret(struct cpu *cpu, uint64_t target)
 {
     unsigned from = cpu->el;
-    uint64_t spsr = cpu->spsr[from], target = cpu->elr[from];
+    uint64_t spsr = cpu->spsr[from];
     unsigned mode = spsr & 0x1f, el = mode >> 2 & 3;
     bool illegal = (mode & 0x10) || (mode & 2) || (mode & 3 && !el) || el > from ||
                    (el == 2 && cpu->m->start_el < 2) || (el == 1 && (cpu->hcr & HCR_TGE) &&
@@ -97,6 +97,7 @@ enum step_result cpu_eret(struct cpu *cpu)
     cpu->uao = spsr >> 23 & 1;
     cpu->ssbs = spsr >> 12 & 1;
     cpu->daif = spsr >> 6 & 0xf;
+    cpu->btype = spsr >> 10 & 3;
     cpu->il = illegal || (spsr >> 20 & 1);
     cpu->ss = false;        /* software step is not implemented */
     if (!illegal)
@@ -122,6 +123,7 @@ static void enter_exception(struct cpu *cpu, unsigned target, enum vector vec, u
     cpu->spsr[target] = pstate;
     cpu->elr[target] = ret;
     cpu->daif = 0xf;
+    cpu->btype = 0;
     cpu->il = cpu->ss = cpu->uao = false;
     if (target == 1 && !(cpu->sctlr[1] & SCTLR_SPAN))
         cpu->pan = true;
@@ -342,14 +344,32 @@ static bool fetch(struct cpu *cpu, uint32_t *insn)
         }
         cpu->fetch_va = cpu->pc & ~0xfffull;
         cpu->fetch_host = e->host;
+        cpu->fetch_guarded = e->guarded;
     }
     memcpy(insn, cpu->fetch_host + (cpu->pc & 0xfff), 4);
     return true;
 }
 
+/* Whether BTI lets an indirect branch of this type land on an instruction. */
+static bool valid_landing(const struct cpu *cpu, uint32_t insn, unsigned btype)
+{
+    bool strict = cpu->sctlr[cpu->el ? cpu->el : 1] >> (cpu->el ? 36 : 35) & 1;
+
+    switch (insn) {
+    case 0xd503233f: case 0xd503237f:               /* PACIASP, PACIBSP */
+        return !strict || btype != 3;
+    case 0xd503245f: return btype != 3;             /* BTI c */
+    case 0xd503249f: return btype != 2;             /* BTI j */
+    case 0xd50324df: return true;                   /* BTI jc */
+    }
+    insn &= 0xffe0001f;
+    return insn == 0xd4200000 || insn == 0xd4400000;    /* BRK, HLT */
+}
+
 static enum step_result step(struct cpu *cpu)
 {
     uint32_t insn;
+    unsigned btype;
     enum step_result res;
 
     if (cpu->il)
@@ -359,7 +379,15 @@ static enum step_result step(struct cpu *cpu)
             return take_sync(cpu, sync_target(cpu, 0), EC_PC_ALIGN, 0, cpu->pc, true, cpu->pc);
         return take_mem_fault(cpu, 0);
     }
+    btype = cpu->btype;
+    if (btype) {
+        if (cpu->fetch_guarded && !valid_landing(cpu, insn, btype))
+            return take_sync(cpu, sync_target(cpu, 0), EC_BTI, btype, cpu->pc, false, 0);
+        cpu->btype = 0;
+    }
     res = cpu_decode_exec(cpu, insn);
+    if (res != STEP_OK)
+        cpu->btype = btype;             /* goes into SPSR_ELx */
     switch (res) {
     case STEP_UNDEF:
         return take_undef(cpu, insn);

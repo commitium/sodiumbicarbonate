@@ -38,12 +38,18 @@ _start:
     str     x1, [x0]
     ldr     x1, =0x0000000040000705
     str     x1, [x0, #8]
+    ldr     x1, =0x0123456789abcdef /* pointer authentication keys */
+    .irp    reg, s3_0_c2_c1_0, s3_0_c2_c1_1, s3_0_c2_c1_2, s3_0_c2_c1_3, s3_0_c2_c2_0, s3_0_c2_c2_1, s3_0_c2_c2_2, s3_0_c2_c2_3, s3_0_c2_c3_0, s3_0_c2_c3_1
+    msr     \reg, x1
+    eor     x1, x1, x1, ror #7
+    add     x1, x1, #0x35
+    .endr
     dsb     sy
     tlbi    vmalle1
     dsb     sy
     isb
     mrs     x0, sctlr_el1
-    ldr     x1, =0x200001005        /* MSCEn, I, C, M */
+    ldr     x1, =0x2c8003005        /* MSCEn, EnIA, EnIB, EnDA, EnDB, I, C, M */
     orr     x0, x0, x1
     bic     x0, x0, #2
     msr     sctlr_el1, x0

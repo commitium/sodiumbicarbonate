@@ -66,6 +66,21 @@ static enum step_result exception(struct cpu *cpu, uint32_t insn)
     return res;
 }
 
+/* BR, BLR and RET, once the target is known. Sets PSTATE.BTYPE for BTI. */
+static void branch_register(struct cpu *cpu, uint32_t insn, uint64_t target)
+{
+    unsigned op = bits(insn, 22, 21), rn = bits(insn, 9, 5);
+
+    if (op == 1) {
+        cpu->x[30] = cpu->pc + 4;
+        cpu->btype = 2;
+    } else if (op == 0) {
+        /* Linkers put veneers behind X16 and X17, so those may enter functions. */
+        cpu->btype = rn == 16 || rn == 17 || !cpu->fetch_guarded ? 1 : 3;
+    }
+    cpu->pc = mmu_branch_target(cpu, target);
+}
+
 enum step_result exec_branch_sys(struct cpu *cpu, uint32_t insn)
 {
     uint64_t next = cpu->pc + 4;
@@ -94,11 +109,36 @@ enum step_result exec_branch_sys(struct cpu *cpu, uint32_t insn)
         /* BR, BLR, RET */
         uint64_t target = reg_zr(cpu, bits(insn, 9, 5));
 
-        if (bits(insn, 22, 21) == 1)
-            cpu->x[30] = next;
-        next = mmu_branch_target(cpu, target);
+        branch_register(cpu, insn, target);
+        return STEP_OK;
+    } else if ((insn & 0xfe9ff800) == 0xd61f0800 && bits(insn, 22, 21) != 3) {
+        /* BRAA, BLRAA, RETAA and their variants */
+        unsigned op = bits(insn, 22, 21), rn = bits(insn, 9, 5), rm = bits(insn, 4, 0);
+        bool register_modifier = bit(insn, 24);
+        uint64_t target = reg_zr(cpu, rn), modifier = register_modifier ? reg_sp(cpu, rm) : 0;
+
+        if (!register_modifier && rm != 31)
+            return STEP_UNDEF;
+        if (op == 2) {
+            if (register_modifier || rn != 31)
+                return STEP_UNDEF;
+            target = cpu->x[30];
+            modifier = cpu->sp;
+        }
+        if (!pauth_auth(cpu, &target, modifier, bit(insn, 10) ? PAUTH_IB : PAUTH_IA))
+            return STEP_TRAP;
+        branch_register(cpu, insn, target);
+        return STEP_OK;
     } else if (insn == 0xd69f03e0) {                    /* ERET */
-        return cpu->el ? cpu_eret(cpu) : STEP_UNDEF;
+        return cpu->el ? cpu_eret(cpu, cpu->elr[cpu->el]) : STEP_UNDEF;
+    } else if ((insn & 0xfffffbff) == 0xd69f0bff) {     /* ERETAA, ERETAB */
+        uint64_t target = cpu->elr[cpu->el];
+
+        if (!cpu->el)
+            return STEP_UNDEF;
+        if (!pauth_auth(cpu, &target, cpu->sp, bit(insn, 10) ? PAUTH_IB : PAUTH_IA))
+            return STEP_TRAP;
+        return cpu_eret(cpu, target);
     } else if ((insn & 0xff000000) == 0xd4000000) {
         return exception(cpu, insn);
     } else if ((insn & 0xffc00000) == 0xd5000000) {

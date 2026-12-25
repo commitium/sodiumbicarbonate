@@ -178,6 +178,32 @@ static enum step_result atomic_op(struct cpu *cpu, uint32_t insn)
     return ok(cpu);
 }
 
+/* LDRAA, LDRAB */
+static enum step_result load_authenticated(struct cpu *cpu, uint32_t insn)
+{
+    unsigned rn = bits(insn, 9, 5), rt = bits(insn, 4, 0);
+    int64_t offset = sext(bit(insn, 22) << 9 | bits(insn, 20, 12), 10) * 8;
+    bool writeback = bit(insn, 11);
+    uint64_t addr, v;
+
+    if ((insn & 0xff200400) != 0xf8200400)
+        return STEP_UNDEF;
+    if (writeback && rn == rt && rn != 31)      /* CONSTRAINED UNPREDICTABLE */
+        return STEP_UNDEF;
+    if (!check_sp(cpu, rn))
+        return STEP_TRAP;
+    addr = reg_sp(cpu, rn);
+    if (!pauth_auth(cpu, &addr, 0, bit(insn, 23) ? PAUTH_DB : PAUTH_DA))
+        return STEP_TRAP;
+    addr += (uint64_t)offset;
+    if (!load(cpu, addr, 8, &v))
+        return STEP_FAULT;
+    if (writeback)
+        set_sp(cpu, rn, true, addr);
+    set_zr(cpu, rt, true, v);
+    return ok(cpu);
+}
+
 static enum step_result single(struct cpu *cpu, uint32_t insn)
 {
     unsigned size = bits(insn, 31, 30), opc = bits(insn, 23, 22);
@@ -219,7 +245,7 @@ static enum step_result single(struct cpu *cpu, uint32_t insn)
     } else if (bits(insn, 11, 10) == 0) {
         return atomic_op(cpu, insn);
     } else {
-        return STEP_UNDEF;                      /* LDRAA, LDRAB: M6 */
+        return load_authenticated(cpu, insn);
     }
 
     if (!simd) {

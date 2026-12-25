@@ -110,10 +110,10 @@ static inline enum step_result trap(struct cpu *cpu, unsigned ec, uint32_t iss)
 }
 
 enum {
-    EC_UNKNOWN = 0x00, EC_WFX = 0x01, EC_FP = 0x07, EC_ILLEGAL = 0x0e, EC_SVC = 0x15,
+    EC_UNKNOWN = 0x00, EC_WFX = 0x01, EC_FP = 0x07, EC_PAUTH = 0x09, EC_BTI = 0x0d, EC_ILLEGAL = 0x0e, EC_SVC = 0x15,
     EC_HVC = 0x16, EC_SMC = 0x17, EC_SYSREG = 0x18, EC_IABT_LOWER = 0x20, EC_IABT = 0x21,
     EC_PC_ALIGN = 0x22, EC_DABT_LOWER = 0x24, EC_DABT = 0x25, EC_SP_ALIGN = 0x26,
-    EC_MOPS = 0x27, EC_BRK = 0x3c,
+    EC_PACFAIL = 0x1c, EC_MOPS = 0x27, EC_BRK = 0x3c,
 };
 
 /* SCTLR_ELx bits. */
@@ -147,6 +147,8 @@ enum {
 #define HCR_HCD  (1ull << 29)
 #define HCR_TRVM (1ull << 30)
 #define HCR_TLOR (1ull << 35)
+#define HCR_APK  (1ull << 40)
+#define HCR_API  (1ull << 41)
 #define HCR_FWB  (1ull << 46)
 #define HCR_TID4 (1ull << 49)
 #define HCR_TICAB (1ull << 50)
@@ -162,12 +164,14 @@ enum {
 #define SCR_HCE (1ull << 8)
 #define SCR_TWI (1ull << 12)
 #define SCR_TWE (1ull << 13)
+#define SCR_APK (1ull << 16)
+#define SCR_API (1ull << 17)
 
 /* cpu.c */
 void cpu_pstate_changed(struct cpu *cpu);   /* after changing EL, PAN or SPSel */
 void cpu_set_spsel(struct cpu *cpu, bool spsel);
 void cpu_set_fpcr(struct cpu *cpu, uint32_t value);
-enum step_result cpu_eret(struct cpu *cpu);
+enum step_result cpu_eret(struct cpu *cpu, uint64_t target);
 
 /* sysreg.c: MRS, MSR, SYS, SYSL and MSR (immediate). */
 enum step_result exec_system(struct cpu *cpu, uint32_t insn);
@@ -189,5 +193,15 @@ enum step_result exec_ldst(struct cpu *cpu, uint32_t insn);
  * filled in, if they do.
  */
 bool fp_enabled(struct cpu *cpu);
+
+/* Pointer authentication. Bit 0 is the B key; instruction keys come first. */
+enum pauth_kind { PAUTH_IA, PAUTH_IB, PAUTH_DA, PAUTH_DB, PAUTH_GA };
+/* These return false, with the trap filled in, if there is one to take. */
+bool pauth_sign(struct cpu *cpu, uint64_t *ptr, uint64_t modifier, enum pauth_kind k);
+bool pauth_auth(struct cpu *cpu, uint64_t *ptr, uint64_t modifier, enum pauth_kind k);
+bool pauth_generic(struct cpu *cpu, uint64_t data, uint64_t modifier, uint64_t *result);
+uint64_t pauth_strip(const struct cpu *cpu, uint64_t ptr, bool data);
+enum step_result pauth_one_source(struct cpu *cpu, uint32_t insn);
+enum step_result pauth_hint(struct cpu *cpu, unsigned hint);
 
 #endif

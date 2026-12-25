@@ -9,7 +9,7 @@ python3 "$here/gen_mmu.py" "$tmp/t.S" "$@" | tee "$tmp/config"
 aarch64-linux-gnu-gcc -nostdlib -static -no-pie -Wl,--build-id=none,--no-warn-rwx-segments \
     -I"$here/../asm" -Wa,-I"$here/../asm" -T "$here/../asm/link.ld" -o "$tmp/t.elf" "$tmp/t.S"
 "$emu" -e 2 "$tmp/t.elf" > "$tmp/a" 2> "$tmp/err" </dev/null || { echo "g6emu failed: $?"; tail -3 "$tmp/err"; }
-timeout 100 qemu-system-aarch64 -M virt,virtualization=on -m 512 -cpu max -nographic -semihosting \
+timeout 100 qemu-system-aarch64 -M virt,virtualization=on -m 512 -cpu max,pauth-qarma3=on -nographic -semihosting \
     -kernel "$tmp/t.elf" </dev/null 2>&1 | tr -d '\r' > "$tmp/b"
 case " $* " in
 *" --only "*)

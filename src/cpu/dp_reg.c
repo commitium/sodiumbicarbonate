@@ -70,6 +70,9 @@ static enum step_result two_source(struct cpu *cpu, uint32_t insn)
             return STEP_UNDEF;
         r = crc32_reflected((uint32_t)a, reg_zr(cpu, bits(insn, 20, 16)), 1u << sz, poly);
         sf = false;
+    } else if (opcode == 12 && sf) {    /* PACGA */
+        if (!pauth_generic(cpu, a, reg_sp(cpu, bits(insn, 20, 16)), &r))
+            return STEP_TRAP;
     } else {
         return STEP_UNDEF;
     }
@@ -86,8 +89,8 @@ static enum step_result one_source(struct cpu *cpu, uint32_t insn)
     uint64_t a = reg_zr(cpu, bits(insn, 9, 5)) & ones(width);
     uint64_t r;
 
-    if (bits(insn, 20, 16))     /* pointer authentication: not yet */
-        return STEP_UNDEF;
+    if (bits(insn, 20, 16))
+        return pauth_one_source(cpu, insn);
     switch (opcode) {
     case 0:     /* RBIT */
         r = reverse_bits(a) >> (64 - width);
