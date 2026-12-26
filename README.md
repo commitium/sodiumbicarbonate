@@ -9,10 +9,15 @@ all seven cores. It also boots all of Android 17: that of AOSP's virtual phone
 (Cuttlefish), with Android's generic kernel, on either board, and that of the Pixel
 11's factory image, with the generic kernel and the virtual phone's drivers.
 
-No UFS storage, display controller, GPU, TPU or any other Pixel hardware beyond the
-cores, interrupt controller, timers and serial port is modelled. Instead there are
-virtio devices, which the phone does not have: a disk, a display without
-acceleration, a touchscreen, a keyboard, and serial ports.
+GrapheneOS for the Pixel 11 starts from its own unmodified images, with its own kernel,
+drivers and `vendor` partition, but [does not get to a picture yet](#grapheneos-as-on-the-phone).
+
+There are two sets of hardware. Virtio devices, which the phone does not have: a disk,
+a display without acceleration, a touchscreen, a keyboard, a network card and serial
+ports. And, with `-u`, the phone's own, as far as its drivers have needed it so far:
+UFS storage, SMMUs, interrupt aggregators, mailboxes, the power manager, the
+security processor with Google's own Trusty in the secure world, and the Titan chip.
+The phone's GPU, display controller, TPU, cameras, sensors, sound, USB and radios are missing.
 
 All A64 integer, atomic, floating-point and Advanced SIMD instructions up to the
 Armv8.8/9.3 baseline are implemented, plus pointer authentication (QARMA3), BTI,
@@ -124,6 +129,28 @@ to prepare 250 apps; the next one took 6 minutes to the first picture. Tested wi
 `tools/android.py` hides one app, PixelDisplayService, which fails without the phone's
 display driver until Android gives up and restarts. Google's app "scone" also keeps
 failing, without consequences so far.
+
+### GrapheneOS, as on the phone
+
+Nothing in the images is changed here, and the emulator has to be the phone's hardware.
+Get the factory image for the Pixel 11 ("cubs") from <https://grapheneos.org/releases>, unpack
+it into a directory of its own, and make the phone's storage out of it (this needs
+`android-tools`, `dtc` and `lz4`):
+
+    tools/grapheneos.py images/grapheneos/img images/grapheneos/phone
+    cd images/grapheneos/phone
+    ../../../build/g6emu -j -e 2 -m 6144 -k Image -i ramdisk.img -d phone.dtb -u disk.img \
+        -l log.txt -c "$(cat cmdline)"
+
+`-u` is the storage. What the phone keeps elsewhere goes into files next to it:
+`disk.img.rpmb` (the storage's replay protected memory) and `disk.img.titan` (the Titan
+chip). They belong together: Android cannot read its data without them.
+
+So far Trusty and KeyMint run, `/data` is encrypted with their keys, and Android's
+system server starts. Then it waits for the display, which waits for the GPU. The GPU's
+kernel driver is open source, but not the instructions that apps' shaders are translated
+to, so there is no way yet to draw what the phone would. The keys and chip numbers that
+the security processor has are made up, so nothing can prove to a server that this is a Pixel.
 
 Ctrl-A x quits. Run `cmake -B build` again afterwards to add the boot tests.
 `build/g6emu` without arguments lists the options.
