@@ -481,6 +481,19 @@ static void set_addressed(struct tlb_entry *e, uint64_t addressed)
     e->addend = (uintptr_t)e->host - addressed;
 }
 
+/* Note in the tags if accesses may need tag checks. The second level does not know. */
+static void set_checked(const struct cpu *cpu, struct tlb_entry *e, uint64_t va, enum mmu_idx idx)
+{
+    uint64_t check = regime_el(idx) == 1 ? TLB_CHECKED : TLB_CHECKED | TLB_OTHER_CHECK;
+
+    if (!e->tagged || !tag_check_mode(cpu, idx) || !top_byte_ignored(cpu, va, idx))
+        return;
+    if (e->tag_r != TLB_INVALID)
+        e->tag_r |= check;
+    if (e->tag_w != TLB_INVALID)
+        e->tag_w |= check;
+}
+
 static uint16_t current_asid(const struct cpu *cpu)
 {
     uint64_t tcr = cpu->tcr[1], ttbr = tcr >> 22 & 1 ? cpu->ttbr1[1] : cpu->ttbr0[1];
@@ -523,9 +536,11 @@ static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
         return e;
     }
     second = tlb2_find(cpu, page, idx, asid);
+    cpu->tlb_used |= 1u << idx;
     if (second && allows(&second->e, page, acc, unaligned)) {
         *e = second->e;
         set_addressed(e, addressed);
+        set_checked(cpu, e, va, idx);
         if (e->lg_size > 12)
             cpu->tlb_large[va >> 55 & 1] = true;
         return e;
@@ -543,14 +558,6 @@ static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
             e->tag_r = e->tag_w = TLB_INVALID;
         else
             e->tag_x = TLB_INVALID;
-    }
-    if (w.tagged && tag_check_mode(cpu, idx) && top_byte_ignored(cpu, va, idx)) {
-        uint64_t check = regime_el(idx) == 1 ? TLB_CHECKED : TLB_CHECKED | TLB_OTHER_CHECK;
-
-        if (e->tag_r != TLB_INVALID)
-            e->tag_r |= check;
-        if (e->tag_w != TLB_INVALID)
-            e->tag_w |= check;
     }
     e->tagged = w.tagged;
     e->frame = w.pa >> 12;
@@ -573,6 +580,7 @@ static struct tlb_entry *lookup(struct cpu *cpu, uint64_t va, enum access acc,
         second = &tlb2_set(cpu, page, idx)[cpu->tlb2_next++ % TLB2_WAYS];
     *second = (struct tlb2_entry){ .e = *e, .idx = (uint8_t)idx, .asid = asid,
                                    .generation = *generation_of(cpu, e) };
+    set_checked(cpu, e, va, idx);
     return e;
 }
 
@@ -586,11 +594,20 @@ static void drop(struct tlb_entry *e)
     e->tag_r = e->tag_w = e->tag_x = e->page = TLB_INVALID;
 }
 
+/* Empty the first level for one context, which it often is already. */
+static void drop_context(struct cpu *cpu, unsigned idx)
+{
+    if (!(cpu->tlb_used >> idx & 1))
+        return;
+    for (unsigned j = 0; j < TLB_SIZE; j++)
+        drop(&cpu->tlb[idx][j]);
+    cpu->tlb_used &= ~(1u << idx);
+}
+
 void mmu_flush(struct cpu *cpu)
 {
     for (unsigned i = 0; i < NUM_IDX; i++)
-        for (unsigned j = 0; j < TLB_SIZE; j++)
-            drop(&cpu->tlb[i][j]);
+        drop_context(cpu, i);
     cpu->tlb_large[0] = cpu->tlb_large[1] = cpu->tlb2_large[0] = cpu->tlb2_large[1] = false;
     for (unsigned i = 0; i < 4; i++)
         cpu->tlb2_generation[i]++;
@@ -600,9 +617,15 @@ void mmu_flush(struct cpu *cpu)
 void mmu_switch_space(struct cpu *cpu)
 {
     for (unsigned i = 0; i <= IDX_EL1_PAN; i++)
-        for (unsigned j = 0; j < TLB_SIZE; j++)
+        for (unsigned j = 0; (cpu->tlb_used >> i & 1) && j < TLB_SIZE; j++)
             if (!cpu->tlb[i][j].global)
                 drop(&cpu->tlb[i][j]);
+    cpu->fetch_va = TLB_INVALID;
+}
+
+void mmu_tag_checks_changed(struct cpu *cpu, enum mmu_idx idx)
+{
+    drop_context(cpu, idx);
     cpu->fetch_va = TLB_INVALID;
 }
 
@@ -631,6 +654,8 @@ void mmu_flush_request(struct cpu *cpu, uint64_t request)
     if (scan)
         cpu->tlb_large[half] = false;
     for (unsigned i = 0; i < NUM_IDX; i++) {
+        if (!(cpu->tlb_used >> i & 1))
+            continue;
         if (scan) {
             for (unsigned j = 0; j < TLB_SIZE; j++) {
                 struct tlb_entry *e = &cpu->tlb[i][j];
@@ -850,6 +875,49 @@ bool mem_store_tag(struct cpu *cpu, uint64_t va, int tag, enum mmu_idx idx)
         return false;
     if (tag >= 0 && e->tagged && e->host)
         *tags_at(cpu, e, va) = (uint8_t)tag;
+    return true;
+}
+
+/* Zero memory, 16 bytes at a time as other cores see it. */
+static void zero_granules(uint8_t *p, unsigned size)
+{
+    static const uint8_t zeros[16];
+
+    for (unsigned i = 0; i < size; i += 16)
+        copy_to_ram(p + i, zeros, 16);
+}
+
+bool mem_fill_tagged(struct cpu *cpu, uint64_t va, unsigned size, int tag, bool zero, enum mmu_idx idx)
+{
+    struct tlb_entry *e = &cpu->tlb[idx][(va >> 12) & (TLB_SIZE - 1)];
+
+    if ((va & 15) || (va & PAGE_MASK_4K) + size > 4096)
+        return false;
+    if ((e->tag_w & ~(TLB_CHECKED | TLB_OTHER_CHECK)) != (va & ~PAGE_MASK_4K)) {
+        e = mmu_lookup(cpu, va, ACC_WRITE, idx);
+        if (!e || !e->host)
+            return false;
+    }
+    if (tag >= 0 && e->tagged)
+        memset(tags_at(cpu, e, va), tag, size / 16);
+    if (zero)
+        zero_granules(e->host + (va & PAGE_MASK_4K), size);
+    return true;
+}
+
+bool mem_zero(struct cpu *cpu, uint64_t va, unsigned size, enum mmu_idx idx)
+{
+    struct tlb_entry *e = &cpu->tlb[idx][(va >> 12) & (TLB_SIZE - 1)];
+    uint8_t *p = e->host + (va & PAGE_MASK_4K);
+
+    if (e->tag_w != (va & ~PAGE_MASK_4K)) {
+        if (!(e->tag_w & TLB_CHECKED))
+            return false;
+        p = mem_checked(cpu, e, e->tag_w, va, size);
+        if (!p)
+            return false;
+    }
+    zero_granules(p, size);
     return true;
 }
 

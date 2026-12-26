@@ -96,6 +96,8 @@ bool mte_store_tags(struct cpu *cpu, uint64_t addr, unsigned size, unsigned tag,
     if (addr & (GRANULE - 1))
         return misaligned(cpu, addr);
     cpu->tag_unchecked = true;
+    if (mem_fill_tagged(cpu, addr, size, enabled ? (int)tag : -1, zero, idx))
+        return true;
     if (!mem_store_tag(cpu, addr, -1, idx) ||                       /* change all or nothing */
         !mem_store_tag(cpu, addr + size - GRANULE, -1, idx))
         return false;

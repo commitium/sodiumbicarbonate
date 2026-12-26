@@ -35,6 +35,8 @@ void cpu_set_spsel(struct cpu *cpu, bool spsel)
 static void set_el(struct cpu *cpu, unsigned el, bool spsel)
 {
     cpu->sp_el[sp_index(cpu)] = cpu->sp;
+    if (el != cpu->el)
+        cpu_pauth_changed(cpu);
     cpu->el = el;
     cpu->spsel = spsel;
     cpu->sp = cpu->sp_el[sp_index(cpu)];
@@ -65,6 +67,7 @@ void cpu_reset(struct cpu *cpu, struct machine *m, unsigned index, uint64_t pc, 
     cpu->bus = &m->bus;
     cpu->tag_bias = (uintptr_t)m->bus.tags - ((uintptr_t)m->bus.ram >> 4);
     cpu->index = index;
+    cpu_pauth_changed(cpu);
     cpu->pc = pc;
     cpu->el = el;
     cpu->spsel = true;
@@ -76,6 +79,7 @@ void cpu_reset(struct cpu *cpu, struct machine *m, unsigned index, uint64_t pc, 
     pmu_reset(cpu);
     cpu->oslsr = 0xa;       /* OS lock implemented and locked */
     cpu_set_fpcr(cpu, 0);
+    cpu->tlb_used = ~0u;                /* zeros are not empty entries */
     mmu_flush(cpu);
     cpu_pstate_changed(cpu);
 }
@@ -540,20 +544,25 @@ static enum step_result debugged_step(struct cpu *cpu)
  */
 static bool translated(struct cpu *cpu, unsigned lines, unsigned *left, enum step_result *res)
 {
-    unsigned reason;
+    unsigned reason, ran;
     uint32_t insn;
 
     cpu->jit_left = (int)*left;
     cpu->jit_lines = lines;
     cpu->landing_btype = 0;
     reason = jit_run(cpu);
-    cpu->ticks += *left - (unsigned)cpu->jit_left;
+    ran = *left - (unsigned)cpu->jit_left;
+    cpu->ticks += ran;
     *left = (unsigned)cpu->jit_left;
     /* Did the last indirect branch lead to an instruction that is not complete? */
     if (cpu->landing_btype && cpu->jit_left == cpu->landing_left - (reason < JIT_AGAIN))
         cpu->btype = cpu->landing_btype;
-    if (reason >= JIT_AGAIN)
-        return reason == JIT_AGAIN || !*left;
+    if (reason >= JIT_AGAIN) {
+        /* With threads, a turn may as well end a little early as interpret what is left of it. */
+        if (reason == JIT_BUDGET && ran && cpu->m && cpu->m->threaded)
+            cpu->yield = true;
+        return reason == JIT_AGAIN || cpu->yield || !*left;
+    }
     memcpy(&insn, cpu->fetch_host + (cpu->pc & 0xfff), 4);
     *res = finish(cpu, insn, reason);
     return true;

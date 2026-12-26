@@ -316,9 +316,15 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
         if (!changed)
             return true;
         *p = v;
+        cpu_pauth_changed(cpu);
         /* The kernel turns keys for pointer authentication on and off for each task. */
         if (p == &cpu->sctlr[1] && !(changed & ~(1ull << 31 | 1ull << 30 | 1ull << 27 | 1ull << 13)))
             return true;
+        /* And what tag checks of programs do. */
+        if (p == &cpu->sctlr[1] && !(changed & ~(1ull << 31 | 1ull << 30 | 1ull << 27 | 1ull << 13 | 3ull << 38))) {
+            mmu_tag_checks_changed(cpu, IDX_EL0);
+            return true;
+        }
         if (p == &cpu->hcr) {
             cpu_set_line(cpu, LINE_VF, v & HCR_VF);
             cpu_set_line(cpu, LINE_VI, v & HCR_VI);
@@ -338,6 +344,8 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
         else if (p >= cpu->smcr && p < cpu->smcr + 4)
             v &= 15 | 1 << 30;                              /* LEN, EZT0 */
         *p = v;
+        if (p == &cpu->scr || pauth_key_half(cpu, key))
+            cpu_pauth_changed(cpu);
         if (p == &cpu->mdscr)
             cpu_set_line(cpu, LINE_STEP, v & 1);
         if (p == &cpu->cntvoff)
@@ -366,7 +374,7 @@ static bool write_register(struct cpu *cpu, unsigned key, uint64_t v)
         cpu->c = v >> 29 & 1;
         cpu->v = v >> 28 & 1;
         break;
-    case SR(3, 3, 4, 2, 1): cpu->daif = v >> 6 & 0xf; break;
+    case SR(3, 3, 4, 2, 1): cpu->daif = v >> 6 & 0xf; cpu_check_lines(cpu); break;
     case SR(3, 3, 4, 2, 2): sme_set_mode(cpu, v & 1, v >> 1 & 1); break;
     case SR(3, 0, 1, 2, 4): break;
     case SR(3, 3, 4, 2, 5): cpu->dit = v >> 24 & 1; break;
@@ -728,6 +736,8 @@ static bool zero_block(struct cpu *cpu, uint64_t va, bool data, bool tags)
 
     if (tags)
         return mte_store_tags(cpu, block, 64, va >> 56 & 15, data, cpu->idx);
+    if (mem_zero(cpu, block, 64, cpu->idx))
+        return true;
     if (!mem_check_tags(cpu, block, 64, true, cpu->idx))
         return false;
     for (unsigned i = 0; i < 64; i += 16)
@@ -866,6 +876,7 @@ static enum step_result pstate_op(struct cpu *cpu, uint32_t insn)
             cpu->daif &= ~imm;
         else
             cpu->daif |= imm;
+        cpu_check_lines(cpu);
         break;
     default:
         return STEP_UNDEF;
@@ -880,6 +891,11 @@ static enum step_result wait_event(struct cpu *cpu, unsigned ti, unsigned rt)
     unsigned target = 0;
     bool wfe = ti & 1;
 
+    if (wfe && cpu->event) {                /* so does this, after SEVL */
+        cpu->event = false;
+        cpu->pc += 4;
+        return STEP_OK;
+    }
     if (!wfe && cpu_irq_pending(cpu)) {     /* completes at once, without trapping */
         cpu->pc += 4;
         return STEP_OK;
@@ -929,6 +945,8 @@ enum step_result exec_system(struct cpu *cpu, uint32_t insn)
             cpu->hcr &= ~HCR_VSE;
             cpu_set_line(cpu, LINE_VSE, false);
         }
+        if (hint == 5)                                  /* SEVL */
+            cpu->event = true;
         cpu->yield = hint == 1;                         /* YIELD */
         return pauth_hint(cpu, hint);                   /* or nothing at all */
     } else if ((insn & 0xffffffc0) == 0xd5031000) {     /* WFET, WFIT */

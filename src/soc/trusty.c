@@ -70,6 +70,7 @@ static void changed(struct cpu *cpu, bool secure)
 {
     cpu->secure = secure;
     cpu->excl_valid = cpu->jit_fp = false;
+    cpu_pauth_changed(cpu);
     cpu_set_line(cpu, LINE_STEP, cpu->mdscr & 1);
     mmu_flush(cpu);
     cpu_pstate_changed(cpu);

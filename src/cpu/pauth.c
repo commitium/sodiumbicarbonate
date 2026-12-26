@@ -200,21 +200,75 @@ static bool trapped(struct cpu *cpu)
     return true;
 }
 
+/* A number for all that the result depends on, apart from the pointer and the modifier. */
+static uint64_t context_of(const struct cpu *cpu, enum pauth_kind k)
+{
+    unsigned el = cpu->el ? cpu->el : 1;
+    const uint64_t parts[] = { cpu->pauth_keys[k].lo, cpu->pauth_keys[k].hi, cpu->tcr[el], el };
+    uint64_t v = k;
+
+    for (unsigned i = 0; i < 4; i++) {
+        v = (v ^ parts[i]) * 0x9e3779b97f4a7c15ull;
+        v ^= v >> 32;
+    }
+    return v | 2;                               /* neither PAUTH_UNKNOWN nor that of an empty entry */
+}
+
+static struct pauth_known *known(struct cpu *cpu, uint64_t ptr, uint64_t modifier, bool auth)
+{
+    return &cpu->pauth_known[auth][(ptr >> 2 ^ modifier >> 4) & (PAUTH_KNOWN - 1)];
+}
+
 bool pauth_sign(struct cpu *cpu, uint64_t *ptr, uint64_t modifier, enum pauth_kind k)
 {
+    struct pauth_known *e;
+    uint64_t result, context;
+
     if (!key_enabled(cpu, k))
         return true;
     if (trapped(cpu))
         return false;
-    *ptr = add_pac(cpu, *ptr, modifier, k);
+    if (k > PAUTH_IB) {
+        *ptr = add_pac(cpu, *ptr, modifier, k);
+        return true;
+    }
+    if (cpu->pauth_context[k] == PAUTH_UNKNOWN)
+        cpu->pauth_context[k] = context_of(cpu, k);
+    context = cpu->pauth_context[k];
+    e = known(cpu, *ptr, modifier, false);
+    if (e->pointer != *ptr || e->modifier != modifier || e->context != context) {
+        result = add_pac(cpu, *ptr, modifier, k);
+        *e = (struct pauth_known){ *ptr, modifier, result, context };
+        /* It will be authenticated soon, and that gives a proper pointer back. */
+        if (pauth_strip(cpu, result, false) == *ptr)
+            *known(cpu, result, modifier, true) = (struct pauth_known){ result, modifier, *ptr, context };
+    }
+    *ptr = e->result;
     return true;
 }
 
 bool pauth_auth(struct cpu *cpu, uint64_t *ptr, uint64_t modifier, enum pauth_kind k)
 {
+    struct pauth_known *e;
+    uint64_t result, context;
+
     if (!key_enabled(cpu, k))
         return true;
-    return !trapped(cpu) && authenticate(cpu, *ptr, modifier, k, ptr);
+    if (trapped(cpu))
+        return false;
+    if (k > PAUTH_IB)
+        return authenticate(cpu, *ptr, modifier, k, ptr);
+    if (cpu->pauth_context[k] == PAUTH_UNKNOWN)
+        cpu->pauth_context[k] = context_of(cpu, k);
+    context = cpu->pauth_context[k];
+    e = known(cpu, *ptr, modifier, true);
+    if (e->pointer != *ptr || e->modifier != modifier || e->context != context) {
+        if (!authenticate(cpu, *ptr, modifier, k, &result))
+            return false;
+        *e = (struct pauth_known){ *ptr, modifier, result, context };
+    }
+    *ptr = e->result;
+    return true;
 }
 
 uint64_t pauth_strip(const struct cpu *cpu, uint64_t ptr, bool data)

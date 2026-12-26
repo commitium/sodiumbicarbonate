@@ -64,12 +64,13 @@ struct jit_page {
 
 /* A detour of a block, for what is rare. Emitted behind it. */
 struct detour {
-    uint8_t *jump[3];               /* the jumps to it: where their distances are */
+    uint8_t *jump[4];               /* the jumps to it: where their distances are */
     unsigned jumps;
     uint8_t *resume;
     unsigned index;                 /* of the instruction in the block */
     uint32_t op;
     bool only_fail;                 /* the handler was called already, and failed */
+    bool leave;                     /* it was, and the block ends here: see cpu_check_lines() */
     /* For memory accesses: the jump here when the TLB says no, the check of the tag that may
        be the reason, and where to go on if it is fine. */
     uint8_t *no_match, *check, *match;
@@ -549,6 +550,12 @@ static void emit_detour(struct jit *j, const struct detour *d, unsigned n)
     }
     for (unsigned i = 0; i < d->jumps; i++)
         land(j, d->jump[i]);
+    if (d->leave) {
+        mov_imm(j, RCX, n - 1 - d->index);
+        mov_imm(j, RAX, JIT_AGAIN);
+        jump_to(j, j->fault);
+        return;
+    }
     for (int h = 0; h < 16; h++)
         if (d->dirty >> h & 1)
             rm(j, true, MOV, h, RBX, reg_disp(d->before[h]));
@@ -932,6 +939,22 @@ static bool dp_reg(struct jit *j, uint32_t insn)
             save_flags(j, opc & 2 ? AFTER_SUB : AFTER_ADD);
         return true;
     }
+    if ((insn & 0x1fe0fc00) == 0x1a000000) {            /* ADC, SBC */
+        bool subtract = opc & 2;
+
+        a = use(j, (int)n);
+        b = use(j, (int)m);
+        mov(j, true, RAX, a);
+        cmp_byte(j, CPU(c), 1);                         /* the host's carry is the opposite of c */
+        if (!subtract)
+            byte(j, 0xf5);                              /* CMC */
+        rr(j, sf, subtract ? 0x19 : 0x11, b, RAX);      /* SBB, ADC */
+        if (opc & 1)
+            save_flags(j, subtract ? AFTER_SUB : AFTER_ADD);
+        d = def(j, dest(rd));
+        mov(j, sf, d, RAX);
+        return true;
+    }
     if ((insn & 0x1fe00000) == 0x0b200000) {            /* add and subtract, extended register */
         unsigned shift = bits(insn, 12, 10);
 
@@ -1118,6 +1141,70 @@ static bool dp_reg(struct jit *j, uint32_t insn)
             mov(j, true, def(j, dest(rd)), RAX);
             return true;
         }
+    }
+    return false;
+}
+
+/*
+ * Sign or authenticate the return address with the stack pointer, if the result is known.
+ * It goes to RAX.
+ */
+static struct detour *return_address(struct jit *j, uint32_t op, bool auth, unsigned key)
+{
+    int pointer = use(j, 30), modifier = use(j, R_SP), table = CPU(pauth_known) + (int)(auth * sizeof(j->cpu->pauth_known[0]));
+    struct detour *d = new_detour(j, op);
+
+    _Static_assert(sizeof(struct pauth_known) == 32, "this is a shift");
+    rr(j, false, MOV, pointer, RAX);
+    shift_imm(j, false, SHR, RAX, 2);
+    rr(j, false, MOV, modifier, RCX);
+    shift_imm(j, false, SHR, RCX, 4);
+    rr(j, false, XOR, RCX, RAX);
+    alu_imm(j, false, AND, RAX, PAUTH_KNOWN - 1);
+    shift_imm(j, false, SHL, RAX, 5);
+    rx(j, true, LEA, RAX, RBX, RAX, 0, table);
+    rm(j, true, CMP, pointer, RAX, (int)offsetof(struct pauth_known, pointer));
+    detour_if(j, d, CC_NE);
+    rm(j, true, CMP, modifier, RAX, (int)offsetof(struct pauth_known, modifier));
+    detour_if(j, d, CC_NE);
+    rm(j, true, LOAD, RCX, RBX, CPU(pauth_context) + (int)(8 * key));
+    rm(j, true, CMP, RCX, RAX, (int)offsetof(struct pauth_known, context));
+    detour_if(j, d, CC_NE);
+    rm(j, true, LOAD, RAX, RAX, (int)offsetof(struct pauth_known, result));
+    return d;
+}
+
+/* The system instructions that are worth it. */
+static bool system_instruction(struct jit *j, uint32_t insn, uint32_t op)
+{
+    int rd = dest(bits(insn, 4, 0));
+    struct detour *d;
+
+    switch (insn & ~31u) {
+    case 0xd53bd040: rm(j, true, LOAD, def(j, rd), RBX, CPU(tpidr[0])); return true;    /* MRS TPIDR_EL0 */
+    case 0xd53bd060: rm(j, true, LOAD, def(j, rd), RBX, CPU(tpidrro)); return true;     /* TPIDRRO_EL0 */
+    case 0xd538d080:                                    /* TPIDR_EL1 */
+        d = new_detour(j, op);
+        alu_mem_imm(j, false, CMP, RBX, CPU(el), 1);
+        detour_if(j, d, CC_B);
+        rm(j, true, LOAD, def(j, rd), RBX, CPU(tpidr[1]));
+        detour_returns(j, d);
+        return true;
+    case 0xd5384100:                                    /* SP_EL0 */
+        d = new_detour(j, op);
+        alu_mem_imm(j, false, CMP, RBX, CPU(el), 1);
+        detour_if(j, d, CC_B);
+        cmp_byte(j, CPU(spsel), 0);
+        detour_if(j, d, CC_E);
+        rm(j, true, LOAD, def(j, rd), RBX, CPU(sp_el[0]));
+        detour_returns(j, d);
+        return true;
+    }
+    if ((insn & 0xffffff3f) == 0xd503233f) {            /* PACIASP, PACIBSP, AUTIASP, AUTIBSP */
+        d = return_address(j, op, bit(insn, 7), bit(insn, 6));
+        mov(j, true, def(j, 30), RAX);
+        detour_returns(j, d);
+        return true;
     }
     return false;
 }
@@ -2458,6 +2545,12 @@ static void call_interpreter(struct jit *j, uint32_t insn, uint32_t op)
     }
     d->only_fail = true;
     detour_if(j, d, CC_NE);
+    if ((insn & ~31u) == 0xd51b4220 || (insn & 0xfffff0ff) == 0xd50340ff) {     /* MSR DAIF, DAIFClr */
+        d = new_detour(j, op);
+        d->leave = true;
+        alu_mem_imm(j, false, CMP, RBX, CPU(jit_lines), -1);
+        detour_if(j, d, CC_E);
+    }
     j->sp_aligned &= j->where[R_SP] >= 0;
 }
 
@@ -2470,16 +2563,24 @@ static bool harmless(uint32_t insn)
     case 0xd51bd040: case 0xd51bd060:                   /* MSR TPIDR_EL0, TPIDRRO_EL0 */
     case 0xd51b4200: case 0xd51b4400: case 0xd51b4420:  /* NZCV, FPCR, FPSR */
     case 0xd5184100:                                    /* SP_EL0 */
-    case 0xd50b7420:                                    /* DC ZVA */
+    case 0xd50b7420: case 0xd50b7460: case 0xd50b7480:  /* DC ZVA, GVA, GZVA */
+    case 0xd50b7a20: case 0xd50b7b20: case 0xd50b7e20:  /* DC CVAC, CVAU, CIVAC */
+    case 0xd51b4220:                                    /* DAIF, but see cpu_check_lines() */
         return true;
     }
     switch (insn) {
     case 0xd503201f:                                    /* NOP */
     case 0xd503233f: case 0xd503237f: case 0xd50323bf: case 0xd50323ff:     /* PACIASP, PACIBSP, AUTIASP, AUTIBSP */
     case 0xd503241f: case 0xd503245f: case 0xd503249f: case 0xd50324df:     /* BTI */
+    case 0xd50320bf: case 0xd50320ff:                   /* SEVL, XPACLRI */
         return true;
     }
-    return (insn & 0xfffff0ff) == 0xd50330bf;           /* DMB */
+    switch (insn & 0xfffff0ff) {
+    case 0xd50330bf: case 0xd50330df:                   /* DMB, ISB */
+    case 0xd50340df: case 0xd50340ff: case 0xd503409f:  /* MSR DAIFSet, DAIFClr, TCO */
+        return true;
+    }
+    return false;
 }
 
 /* What an instruction means for its block. */
@@ -2576,6 +2677,20 @@ static void branch(struct jit *j, uint32_t insn, uint32_t op)
         jump_to(j, kind == 2 ? j->lookup : j->lookup_indirect);
         /* Rarely: the handler sets the PC. */
         d->resume = j->p;
+        memset(d->after, -1, sizeof(d->after));
+        jump_to(j, j->miss);
+        return;
+    } else if ((insn & 0xfffffbff) == 0xd65f0bff) {     /* RETAA, RETAB */
+        struct detour *d = return_address(j, op, true, bit(insn, 10));
+
+        flush(j, 0xffff, false);
+        rr(j, true, MOV, RAX, RCX);
+        shift_imm(j, true, SAR, RCX, 55);
+        alu_imm(j, true, ADD, RCX, 1);
+        alu_imm(j, true, CMP, RCX, 1);
+        detour_if(j, d, CC_A);
+        jump_to(j, j->lookup);
+        d->resume = j->p;                               /* the handler sets the PC */
         memset(d->after, -1, sizeof(d->after));
         jump_to(j, j->miss);
         return;
@@ -2704,6 +2819,8 @@ static uint32_t translate(struct jit *j, struct cpu *cpu, unsigned offset)
         }
         if (insn == 0xd503201f || (insn & 0xffffff3f) == 0xd503241f || (insn & 0xffc00000) == 0xf9800000)
             continue;                                   /* NOP, BTI, PRFM */
+        if ((insn & 0xfffff0ff) == 0xd50330df)
+            continue;                                   /* ISB: each block looks for changes anyway */
         op = (struct fast_op *)(void *)j->data;
         fast_decode(op, insn);
         if (last == BRANCH && j->index == n - 1) {
@@ -2716,12 +2833,7 @@ static uint32_t translate(struct jit *j, struct cpu *cpu, unsigned offset)
         case 5: case 13: done = dp_reg(j, insn); break;
         case 4: case 6: case 12: case 14: done = load_store(j, insn, address(op)); break;
         case 7: case 15: done = vector(j, insn, address(op)); break;
-        case 10: case 11:
-            if ((insn & ~31u) == 0xd53bd040) {          /* MRS TPIDR_EL0 */
-                rm(j, true, LOAD, def(j, dest(bits(insn, 4, 0))), RBX, CPU(tpidr));
-                done = true;
-            }
-            break;
+        case 10: case 11: done = system_instruction(j, insn, address(op)); break;
         }
         if (!done)
             call_interpreter(j, insn, address(op));

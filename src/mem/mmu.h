@@ -15,6 +15,8 @@ enum access { ACC_READ, ACC_WRITE, ACC_FETCH };
 struct tlb_entry *mmu_lookup(struct cpu *cpu, uint64_t va, enum access acc, enum mmu_idx idx);
 
 void mmu_flush(struct cpu *cpu);
+/* After a change of what failed tag checks do in a context. */
+void mmu_tag_checks_changed(struct cpu *cpu, enum mmu_idx idx);
 /* After a change of the EL1 translation table or address space: the second level stays. */
 void mmu_switch_space(struct cpu *cpu);
 /*
@@ -150,6 +152,13 @@ static inline bool mem_store(struct cpu *cpu, uint64_t va, unsigned size, const 
  */
 bool mem_load_tag(struct cpu *cpu, uint64_t va, unsigned *tag, enum mmu_idx idx);
 bool mem_store_tag(struct cpu *cpu, uint64_t va, int tag, enum mmu_idx idx);
+/*
+ * Set the tags of some granules within a page of RAM, unless tag is negative, and zero them
+ * if asked to. All that does not take a closer look: false if it does, with nothing changed.
+ */
+bool mem_fill_tagged(struct cpu *cpu, uint64_t va, unsigned size, int tag, bool zero, enum mmu_idx idx);
+/* Zero size bytes, which is their alignment too, with a tag check. False as above. */
+bool mem_zero(struct cpu *cpu, uint64_t va, unsigned size, enum mmu_idx idx);
 /* Could tag checks have any effect here? */
 bool mem_tags_matter(const struct cpu *cpu, enum mmu_idx idx);
 /* Do the tag check of an access that will be made in pieces, before the first one. */

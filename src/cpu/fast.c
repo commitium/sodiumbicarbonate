@@ -122,6 +122,17 @@ HANDLER(mrs_sp_el0)
     return next(cpu);
 }
 
+HANDLER(mrs_tpidrro) { cpu->r[op->rd] = cpu->tpidrro; return next(cpu); }
+
+/* DC ZVA, unless it traps, faults or fails a tag check. */
+HANDLER(dc_zva)
+{
+    if (UNLIKELY((!cpu->el && !(cpu->sctlr[1] & SCTLR_DZE)) || (cpu->el < 2 && (cpu->hcr & HCR_TDZ)) ||
+                 !mem_zero(cpu, cpu->r[op->rn] & ~63ull, 64, cpu->idx)))
+        return general_branch(cpu, op);
+    return next(cpu);
+}
+
 /* ---- Loads and stores of general registers ---- */
 
 enum { R_ZERO = 31, R_UNUSED = 32, R_SP = 33 };
@@ -462,6 +473,12 @@ static void decode_branch(struct fast_op *op, uint32_t insn)
     } else if ((insn & ~31u) == 0xd5384100) {
         op->rd = dest(rt);
         op->run = mrs_sp_el0;
+    } else if ((insn & ~31u) == 0xd53bd060) {
+        op->rd = dest(rt);
+        op->run = mrs_tpidrro;
+    } else if ((insn & ~31u) == 0xd50b7420) {
+        op->rn = (uint8_t)rt;
+        op->run = dc_zva;
     }
 }
 

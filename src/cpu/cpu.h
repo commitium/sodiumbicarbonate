@@ -104,6 +104,16 @@ struct pauth_result {
     struct pauth_key key;
 };
 
+/*
+ * Pointers signed or authenticated lately with one of the keys for instructions, where
+ * translated code looks. It stands for the key and all else that matters, and 1 for not known.
+ */
+#define PAUTH_KNOWN 512
+#define PAUTH_UNKNOWN 1
+struct pauth_known {
+    uint64_t pointer, modifier, result, context;
+};
+
 /* The first four are driven by the interrupt controller, the rest is HCR_EL2.{VF,VI,VSE}. */
 enum cpu_line {
     LINE_IRQ = 1, LINE_FIQ = 2, LINE_VIRQ = 4, LINE_VFIQ = 8,
@@ -160,6 +170,7 @@ struct cpu {
     uint64_t resume_entry, resume_context;
     bool online;
     bool yield;                 /* end this core's turn */
+    bool event;                 /* the event register, for WFE */
 
     union vreg vr[32];
     uint64_t p[16], ffr;    /* SVE predicates, a bit for each byte */
@@ -204,6 +215,8 @@ struct cpu {
 
     struct pauth_key pauth_keys[5];     /* by enum pauth_kind */
     struct pauth_result pauth_cache[PAUTH_CACHE];
+    uint64_t pauth_context[2];          /* for keys A and B */
+    struct pauth_known pauth_known[2][PAUTH_KNOWN];     /* signed, authenticated */
 
     /* Exclusive monitor. Success requires memory to still hold the value. */
     bool excl_valid;
@@ -211,6 +224,7 @@ struct cpu {
     unsigned excl_size;
 
     struct tlb_entry tlb[NUM_IDX][TLB_SIZE];
+    unsigned tlb_used;      /* contexts with anything in there, a bit for each */
     bool tlb_large[2];      /* block mappings cached in the low / high VA half, */
     bool tlb2_large[2];     /* and in the second level */
     unsigned tlb2_generation[4], tlb2_next;     /* + 1 for global entries, + 2 for blocks */
@@ -260,6 +274,21 @@ static inline void cpu_set_line(struct cpu *cpu, enum cpu_line line, bool on)
         __atomic_fetch_or(&cpu->lines, line, __ATOMIC_SEQ_CST);
     else
         __atomic_fetch_and(&cpu->lines, ~(unsigned)line, __ATOMIC_SEQ_CST);
+}
+/* After a change of a key, the exception level or the registers that control these. */
+static inline void cpu_pauth_changed(struct cpu *cpu)
+{
+    cpu->pauth_context[0] = cpu->pauth_context[1] = PAUTH_UNKNOWN;
+}
+
+/*
+ * After a change of what is masked: make translated code stop, as an interrupt may be due.
+ * At once, because it may be masked again two instructions later.
+ */
+static inline void cpu_check_lines(struct cpu *cpu)
+{
+    if (__atomic_load_n(&cpu->lines, __ATOMIC_RELAXED))
+        cpu->jit_lines = ~0u;
 }
 bool cpu_irq_pending(const struct cpu *cpu);    /* wakes WFI even when masked */
 

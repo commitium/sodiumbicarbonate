@@ -1,8 +1,48 @@
 /* AES, SHA-1, SHA-256, SHA-512 and SHA-3 instructions. */
 #include <string.h>
+#ifdef __x86_64__
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
 
 #include "cpu/internal.h"
 #include "cpu/simd.h"
+
+#ifdef __x86_64__
+/*
+ * SHA-256 (op as in the encodings of three registers, or 0 for SHA256SU0) where the host has such instructions. Those keep the
+ * state as ABEF and CDGH, from the highest word down, and do two rounds at a time.
+ */
+__attribute__((target("sha,sse4.1")))
+static __m128i sha256_native(unsigned op, __m128i d, __m128i n, __m128i m)
+{
+    __m128i abcd = op == 4 ? d : n, efgh = op == 4 ? n : d, low, high, abef, cdgh;
+
+    if (op == 0)                /* SHA256SU0 */
+        return _mm_sha256msg1_epu32(d, n);
+    if (op == 6)                /* the rest of the schedule */
+        return _mm_sha256msg2_epu32(_mm_add_epi32(d, _mm_alignr_epi8(m, n, 4)), m);
+    abcd = _mm_shuffle_epi32(abcd, 0xb1);                       /* B A D C, lowest first */
+    efgh = _mm_shuffle_epi32(efgh, 0xb1);
+    abef = _mm_unpacklo_epi64(efgh, abcd);                      /* F E B A */
+    cdgh = _mm_unpackhi_epi64(efgh, abcd);                      /* H G D C */
+    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, m);
+    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(m, 0x0e));
+    low = _mm_shuffle_epi32(abef, 0xb1);                        /* E F A B */
+    high = _mm_shuffle_epi32(cdgh, 0xb1);                       /* G H C D */
+    return op == 4 ? _mm_unpackhi_epi64(low, high) : _mm_unpacklo_epi64(low, high);
+}
+
+static bool host_sha(void)
+{
+    static int known = -1;
+    unsigned a, b = 0, c, d;
+
+    if (known < 0)
+        known = __builtin_cpu_supports("sse4.1") && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 29 & 1);
+    return known;
+}
+#endif
 
 static uint8_t sbox[256], inv_sbox[256];
 
@@ -109,6 +149,17 @@ static enum step_result sha_3reg(struct cpu *cpu, uint32_t insn)
 
     if (bits(insn, 23, 22))
         return STEP_UNDEF;
+#ifdef __x86_64__
+    if (op >= 4 && op <= 6 && host_sha()) {
+        __m128i result = sha256_native(op, _mm_loadu_si128((const void *)&d), _mm_loadu_si128((const void *)&n),
+                                       _mm_loadu_si128((const void *)&m));
+
+        _mm_storeu_si128((void *)&r, result);
+        set_v(cpu, rd, &r);
+        cpu->pc += 4;
+        return STEP_OK;
+    }
+#endif
     switch (op) {
     case 0: case 1: case 2: {               /* SHA1C, SHA1P, SHA1M */
         uint32_t e = n.s[0];
@@ -186,6 +237,13 @@ static enum step_result sha_2reg(struct cpu *cpu, uint32_t insn)
         r.s[3] = rol32(d.s[3], 1) ^ rol32(d.s[0] ^ n.s[1], 2);
         break;
     case 2:                                 /* SHA256SU0 */
+#ifdef __x86_64__
+        if (host_sha()) {
+            _mm_storeu_si128((void *)&r, sha256_native(0, _mm_loadu_si128((const void *)&d),
+                                                       _mm_loadu_si128((const void *)&n), _mm_setzero_si128()));
+            break;
+        }
+#endif
         for (int i = 0; i < 4; i++) {
             uint32_t t = i < 3 ? d.s[i + 1] : n.s[0];
 
