@@ -44,6 +44,7 @@ unsigned jit_run(struct cpu *cpu) { (void)cpu; return JIT_STEP; }
 #include "cpu/fast.h"
 #include "cpu/internal.h"
 #include "cpu/simd.h"
+#include "mem/hugepage.h"
 #include "mem/mmu.h"
 #include "soc/machine.h"
 
@@ -3202,15 +3203,12 @@ struct jit *jit_new(void)
     if (!j)
         return NULL;
     /* Low addresses, so that they fit into the constants of instructions. */
-    j->base = mmap(NULL, CODE_SIZE + COLD_SIZE + DATA_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT | MAP_NORESERVE, -1, 0);
-    j->pages = mmap(NULL, MAX_PAGES * sizeof(*j->pages), PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (j->base == MAP_FAILED || j->pages == MAP_FAILED) {
+    j->base = huge_map(CODE_SIZE + COLD_SIZE + DATA_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_32BIT);
+    j->pages = huge_map(MAX_PAGES * sizeof(*j->pages), PROT_READ | PROT_WRITE, 0);
+    if (!j->base || !j->pages) {
         jit_free(j);
         return NULL;
     }
-    madvise(j->base, CODE_SIZE, MADV_HUGEPAGE);
     pthread_mutex_init(&j->lock, NULL);
     j->generation = 1;
     memcpy(j->base, constants, sizeof(constants));
@@ -3226,9 +3224,9 @@ void jit_free(struct jit *j)
 {
     if (!j)
         return;
-    if (j->base != MAP_FAILED)
+    if (j->base)
         munmap(j->base, CODE_SIZE + COLD_SIZE + DATA_SIZE);
-    if (j->pages != MAP_FAILED)
+    if (j->pages)
         munmap(j->pages, MAX_PAGES * sizeof(*j->pages));
     free(j);
 }

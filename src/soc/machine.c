@@ -1,10 +1,12 @@
 #include "soc/machine.h"
 
 #include "cpu/jit.h"
+#include "mem/hugepage.h"
 
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -46,7 +48,8 @@ bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
                            .extras = extras ? *extras : none };
     extras = &m->extras;
     m->disk.file = m->vnc.listener = m->vnc.viewer = m->net.socket = -1;
-    m->cpus = calloc(ncpus, sizeof(*m->cpus));
+    /* Each has TLBs of several hundred KB: huge pages keep them from filling the host's. */
+    m->cpus = huge_map(ncpus * sizeof(*m->cpus), PROT_READ | PROT_WRITE, 0);
     if (!m->cpus || !bus_init(&m->bus, board->ram_base, ram_size, PHONE_LOW_RAM, extras->storage ? PHONE_HIGH_RAM : 0))
         return false;
     pthread_mutexattr_init(&recursive);
@@ -114,7 +117,8 @@ void machine_free(struct machine *m)
     console_free(&m->console);
     disk_free(&m->disk);
     bus_free(&m->bus);
-    free(m->cpus);
+    if (m->cpus)
+        munmap(m->cpus, m->ncpus * sizeof(*m->cpus));
 }
 
 static bool timer_fires(uint64_t ctl, uint64_t cval, uint64_t now)

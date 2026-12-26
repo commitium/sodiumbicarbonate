@@ -3,6 +3,8 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#include "mem/hugepage.h"
+
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "a little-endian host is required"
 #endif
@@ -10,9 +12,7 @@
 /* Zeros, which take no space until something is written there. */
 static uint8_t *reserve(uint64_t size)
 {
-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-
-    return p == MAP_FAILED ? NULL : p;
+    return huge_map(size, PROT_READ | PROT_WRITE, 0);
 }
 
 bool bus_init(struct bus *bus, uint64_t ram_base, uint64_t ram_size, uint64_t first_part, uint64_t second_base)

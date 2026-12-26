@@ -14,6 +14,7 @@ add_library(g6core STATIC
   src/sha256.c
   src/aes.c
   src/mem/bus.c
+  src/mem/hugepage.c
   src/mem/mmu.c
   src/soc/uart.c
   src/soc/ufs.c
