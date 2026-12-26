@@ -367,18 +367,20 @@ static void power_written(void *phone, unsigned node, uint64_t value)
         ufs_power(&p->ufs, value != 0);
 }
 
-static bool add_frequencies(struct phone *p)
-{
-    struct device levels = frequencies_levels(&p->frequencies), cores = frequencies_cores(&p->frequencies), votes;
-    struct device temperatures = thermal_tables();
-
-    return add(p, &levels) && add(p, &cores) && add(p, &temperatures) &&
-           (!frequencies_votes(&p->frequencies, &p->tree, &votes) || add(p, &votes));
-}
-
 static uint64_t milliseconds(void *machine)
 {
     return machine_time(machine) / (CNTFRQ / 1000);
+}
+
+static bool add_frequencies(struct phone *p)
+{
+    struct device levels = frequencies_levels(&p->frequencies), cores = frequencies_cores(&p->frequencies), votes;
+    struct device temperatures = thermal_tables(), statistics = statistics_device(&p->statistics);
+
+    p->statistics.now = milliseconds;
+    p->statistics.clock = p->m;
+    return add(p, &statistics) && add(p, &levels) && add(p, &cores) && add(p, &temperatures) &&
+           (!frequencies_votes(&p->frequencies, &p->tree, &votes) || add(p, &votes));
 }
 
 /* What it keeps is next to the storage. */

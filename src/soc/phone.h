@@ -12,6 +12,7 @@
 #include "soc/smmu.h"
 #include "soc/spmi.h"
 #include "soc/sst.h"
+#include "soc/statistics.h"
 #include "soc/thermal.h"
 #include "soc/trusty.h"
 #include "soc/ufs.h"
@@ -35,6 +36,7 @@ struct phone {
     struct frequencies frequencies;
     struct ufs ufs;
     struct titan titan;
+    struct statistics statistics;
     struct trusty trusty;
     unsigned ufs_power;                 /* the power manager's file for it */
     void **memory;                      /* what the devices are in */

@@ -76,6 +76,14 @@ unsigned frequencies_of(const char *part, unsigned level, unsigned *mhz)
     return 0;
 }
 
+unsigned frequencies_number(const char *part)
+{
+    for (unsigned i = 0; i < NPARTS; i++)
+        if (!strcmp(parts[i].name, part))
+            return i;
+    return 0;
+}
+
 static uint32_t level(const struct part *p, unsigned i)
 {
     return i < levels_of(p) ? p->mhz[i] | 1u << 14 | (1000 - 25 * i) << 16 : 0;     /* MHz, valid, mV */

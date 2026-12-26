@@ -24,6 +24,8 @@ struct frequencies {
 void frequencies_message(const uint32_t in[3], uint32_t out[3]);
 /* How many levels a part has, 0 if it is unknown, and the frequency of one of them. */
 unsigned frequencies_of(const char *part, unsigned level, unsigned *mhz);
+/* The number of a part; 0 (which is the GPU's, too) if it has no levels. */
+unsigned frequencies_number(const char *part);
 /* Make the folders. The votes' registers are where the tree has them. */
 void frequencies_files(struct cpm *c, const struct tree *t);
 struct device frequencies_levels(struct frequencies *f);

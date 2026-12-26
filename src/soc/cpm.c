@@ -6,11 +6,13 @@
 #include <time.h>
 
 #include "soc/frequencies.h"
+#include "soc/statistics.h"
 #include "soc/thermal.h"
 
 /* The services a message can be for. */
 enum {
     PING = 0, POWER_BLOCKS = 5, CONTROLLERS = 8, POWER_CHIP = 0x0a, TEMPERATURES = 0x0c, FREQUENCIES = 0x0e,
+    STATISTICS = 0x68,
 };
 enum { REQUEST = 1, RESPONSE = 2 };             /* kinds of message */
 
@@ -297,6 +299,9 @@ void cpm_message(void *cpm, struct mailbox *box, const uint32_t *message)
             break;
         case TEMPERATURES:
             thermal_message(c->tree, message + 1, answer + 1);
+            break;
+        case STATISTICS:
+            statistics_message(message + 1, answer + 1);
             break;
         default:
             if (c->verbose)

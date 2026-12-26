@@ -35,6 +35,7 @@ add_library(g6core STATIC
   src/soc/trusty.c
   src/soc/frequencies.c
   src/soc/thermal.c
+  src/soc/statistics.c
   src/soc/gia.c
   src/soc/mailbox.c
   src/soc/cpm.c
