@@ -16,6 +16,8 @@ add_library(g6core STATIC
   src/mem/mmu.c
   src/soc/uart.c
   src/soc/ufs.c
+  src/soc/rpmb.c
+  src/soc/bootloader.c
   src/soc/console.c
   src/soc/disk.c
   src/soc/display.c

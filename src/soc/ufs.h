@@ -1,13 +1,15 @@
 /*
  * The phone's storage: a UFS host controller (JESD223, version 4, with several queues)
  * with what Google put around it, and the UFS device (JESD220) that it is connected to.
- * The device has one logical unit, which is a file.
+ * The device has one logical unit, which is a file, and the replay protected memory, which is
+ * in another file next to it.
  */
 #ifndef G6_UFS_H
 #define G6_UFS_H
 
 #include "mem/bus.h"
 #include "soc/gia.h"
+#include "soc/rpmb.h"
 #include "soc/smmu.h"
 
 #define UFS_QUEUES 16
@@ -42,6 +44,7 @@ struct ufs {
     uint32_t *attributes[2];            /* of the link: this end's and the device's; 65536 each */
 
     /* The device. */
+    struct rpmb rpmb;
     uint64_t values[256];
     bool flags[256];
 

@@ -138,7 +138,7 @@ enum {
     INQUIRY = 0x12, MODE_SELECT_6 = 0x15, MODE_SENSE_6 = 0x1a, START_STOP = 0x1b, READ_CAPACITY_10 = 0x25,
     READ_10 = 0x28, WRITE_10 = 0x2a, VERIFY_10 = 0x2f, PRE_FETCH_10 = 0x34, SYNCHRONIZE_10 = 0x35, UNMAP = 0x42,
     MODE_SELECT_10 = 0x55, MODE_SENSE_10 = 0x5a, READ_16 = 0x88, WRITE_16 = 0x8a, PRE_FETCH_16 = 0x90,
-    SYNCHRONIZE_16 = 0x91, SERVICE_ACTION_IN = 0x9e, REPORT_LUNS = 0xa0,
+    SYNCHRONIZE_16 = 0x91, SERVICE_ACTION_IN = 0x9e, REPORT_LUNS = 0xa0, SECURITY_IN = 0xa2, SECURITY_OUT = 0xb5,
 };
 
 struct sense {
@@ -286,6 +286,22 @@ static bool read_write(const struct ufs *u, const uint8_t *c, struct data *d, st
     return move_blocks(u, d, write, block, count) || fail(s, MEDIUM_ERROR, write ? 0x0c : 0x11);
 }
 
+/* The commands of the replay protected memory. */
+static bool secure_memory(struct ufs *u, const uint8_t *c, struct data *d, struct sense *s)
+{
+    struct rpmb_frame frames[RPMB_FRAMES];
+    uint32_t length = get32(c + 6), count = length / sizeof(frames[0]);
+
+    if (!u->rpmb.file || (c[0] != SECURITY_IN && c[0] != SECURITY_OUT))
+        return bad_command(s);
+    if (c[1] != 0xec || get16(c + 2) != 1 || !count || count > RPMB_FRAMES || length % sizeof(frames[0]))
+        return bad_field(s);                            /* 0xec: UFS; 1: this memory, its first region */
+    if (c[0] == SECURITY_IN ? !rpmb_receive(&u->rpmb, frames, count) || !give(d, frames, length) :
+                              !take(d, frames, length) || !rpmb_send(&u->rpmb, frames, count))
+        return bad_field(s);
+    return true;
+}
+
 /* False, with a reason, if it failed. */
 static bool scsi(struct ufs *u, unsigned unit, const uint8_t *c, struct data *d, struct sense *s)
 {
@@ -307,6 +323,8 @@ static bool scsi(struct ufs *u, unsigned unit, const uint8_t *c, struct data *d,
             u->values[2] = c[4] >> 4 == 2 ? 0x22 : c[4] >> 4 == 3 ? 0x33 : 0x11;    /* asleep, off, active */
         return true;
     }
+    if (unit == UNIT_RPMB)
+        return secure_memory(u, c, d, s);
     if (unit)
         return bad_command(s);
     switch (c[0]) {
@@ -877,6 +895,7 @@ void ufs_power(struct ufs *u, bool on)
 bool ufs_init(struct ufs *u, const char *file)
 {
     off_t size;
+    char *name;
 
     u->file = open(file, O_RDWR | O_CLOEXEC);
     if (u->file < 0 && (errno == EACCES || errno == EROFS)) {
@@ -892,6 +911,11 @@ bool ufs_init(struct ufs *u, const char *file)
         return false;
     }
     u->blocks = (uint64_t)size / UFS_BLOCK;
+    if (asprintf(&name, "%s.rpmb", file) < 0)
+        return false;
+    if (!rpmb_open(&u->rpmb, name))
+        fprintf(stderr, "g6emu: %s: no replay protected memory\n", name);
+    free(name);
     for (unsigned i = 0; i < 2; i++)
         if (!(u->attributes[i] = calloc(65536, sizeof(uint32_t))))
             return false;
@@ -912,6 +936,7 @@ void ufs_free(struct ufs *u)
 {
     if (u->file)
         close(u->file);
+    rpmb_close(&u->rpmb);
     free(u->attributes[0]);
     free(u->attributes[1]);
     *u = (struct ufs){ 0 };

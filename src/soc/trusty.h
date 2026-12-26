@@ -10,6 +10,7 @@
 #define G6_TRUSTY_H
 
 #include "cpu/cpu.h"
+#include "soc/bootloader.h"
 #include "soc/ffa.h"
 #include "soc/secure.h"
 #include "soc/tensor_g6.h"
@@ -22,6 +23,8 @@
 #define CONFIG_SIZE 0x32000ull
 /* What Trusty is started with is in the last page of that, which nothing uses. */
 #define BOOT_ARGUMENTS (CONFIG_BASE + CONFIG_SIZE - 0x1000)
+/* A page of the normal world that is used before that starts. */
+#define LOADER_PAGE (CONFIG_BASE - 0x1000)
 
 struct world;
 
@@ -31,9 +34,10 @@ struct trusty {
     struct trusty_core {
         struct world *other;        /* the state of the world that the core is not in */
         bool started;
-        enum { RETURN_RESULT, RETURN_NOTHING, RETURN_OFF, RETURN_SUSPEND, RETURN_AWAKE } then;
+        enum { RETURN_RESULT, RETURN_NOTHING, RETURN_OFF, RETURN_SUSPEND, RETURN_AWAKE, RETURN_LOADER } then;
     } cores[G6_NCORES];
     struct ffa ffa;
+    struct bootloader loader;
     struct secure secure;
     char line[256];                 /* of its log, so far */
     unsigned length;

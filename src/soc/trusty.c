@@ -103,7 +103,8 @@ static void start(struct cpu *cpu)
     cpu->x[2] = sizeof(model);
     changed(cpu, true);
     t->cores[cpu->index].started = true;
-    t->cores[cpu->index].then = RETURN_NOTHING;
+    /* The bootloader runs on the first core, before the system. */
+    t->cores[cpu->index].then = cpu->index || t->loader.handle ? RETURN_NOTHING : RETURN_LOADER;
 }
 
 static void enter(struct cpu *cpu, uint64_t function, uint64_t x1, uint64_t x2, uint64_t x3, int then)
@@ -155,11 +156,16 @@ void trusty_interrupt(struct cpu *cpu)
 static void leave(struct cpu *cpu)
 {
     uint64_t result = cpu->x[1];
+    uint32_t call[4];
 
     switch_worlds(cpu);
     switch (trusty_of(cpu)->cores[cpu->index].then) {
     case RETURN_RESULT: cpu->x[0] = result; break;
     case RETURN_NOTHING: break;
+    case RETURN_LOADER:
+        if (bootloader_next(&trusty_of(cpu)->loader, (int32_t)result, call))
+            enter(cpu, call[0], call[1], call[2], call[3], RETURN_LOADER);
+        break;
     case RETURN_OFF:
         cpu->online = false;
         cpu->yield = true;
@@ -232,14 +238,13 @@ bool trusty_call(struct cpu *cpu)
 
 /* ---- Loading ---- */
 
-/* Copy a partition, without the signature in front, to memory. False if there is nothing. */
-static bool load(struct machine *m, int storage, const char *name, uint64_t base, uint64_t size)
+/* Copy a partition from some offset on, or as much of it as fits. False if there is nothing. */
+static bool load(int storage, const char *name, uint32_t skip, uint8_t *to, uint64_t size)
 {
-    enum { BLOCK = 4096, SIGNATURE = 0x5000 };
+    enum { BLOCK = 4096 };
     uint8_t header[BLOCK], entry[128];
     uint64_t at, first, last, length;
     uint32_t entries;
-    uint8_t *to = bus_ram_ptr(&m->bus, base, size);
 
     if (!to || pread(storage, header, sizeof(header), BLOCK) != BLOCK || memcmp(header, "EFI PART", 8))
         return false;
@@ -256,10 +261,10 @@ static bool load(struct machine *m, int storage, const char *name, uint64_t base
             continue;
         memcpy(&first, entry + 32, 8);
         memcpy(&last, entry + 40, 8);
-        length = (last - first + 1) * BLOCK - SIGNATURE;
+        length = (last - first + 1) * BLOCK - skip;
         if (length > size)
             length = size;
-        if (pread(storage, to, length, (off_t)(first * BLOCK + SIGNATURE)) != (ssize_t)length)
+        if (pread(storage, to, length, (off_t)(first * BLOCK + skip)) != (ssize_t)length)
             return false;
         return to[0] || to[1] || to[2] || to[3];
     }
@@ -268,12 +273,20 @@ static bool load(struct machine *m, int storage, const char *name, uint64_t base
 
 bool trusty_init(struct trusty *t, struct machine *m, int storage)
 {
+    enum { SIGNATURE = 0x5000 };        /* in front of firmware */
+    uint8_t vbmeta[0x10000] = { 0 };
+
     t->m = m;
-    if (!load(m, storage, "gc_a", CONFIG_BASE, CONFIG_SIZE) || !load(m, storage, "tzsw_a", TRUSTY_BASE, TRUSTY_SIZE)) {
+    if (!load(storage, "gc_a", SIGNATURE, bus_ram_ptr(&m->bus, CONFIG_BASE, CONFIG_SIZE), CONFIG_SIZE) ||
+        !load(storage, "tzsw_a", SIGNATURE, bus_ram_ptr(&m->bus, TRUSTY_BASE, TRUSTY_SIZE), TRUSTY_SIZE)) {
         fprintf(stderr, "g6emu: the storage has no secure world: there will be no keys\n");
         return true;
     }
     memcpy(bus_ram_ptr(&m->bus, BOOT_ARGUMENTS, sizeof(model)), model, sizeof(model));
+    if (!load(storage, "vbmeta_a", 0, vbmeta, sizeof(vbmeta)))
+        fprintf(stderr, "g6emu: the storage has no vbmeta partition: keys are not bound to the system\n");
+    bootloader_init(&t->loader, &t->ffa, LOADER_PAGE, bus_ram_ptr(&m->bus, LOADER_PAGE, 0x1000), vbmeta,
+                    sizeof(vbmeta));
     t->secure.verbose = m->verbose;
     if (!secure_init(&t->secure, &m->bus, &m->gic, bus_ram_ptr(&m->bus, CONFIG_BASE, CONFIG_SIZE), CONFIG_SIZE))
         return false;

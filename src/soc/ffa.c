@@ -306,6 +306,37 @@ bool ffa_call(struct ffa *f, struct bus *bus, bool secure, uint64_t x[8])
     return true;
 }
 
+uint64_t ffa_offer(struct ffa *f, uint64_t address, uint32_t pages)
+{
+    struct { uint32_t pages, ranges; uint64_t reserved, address; uint32_t count, reserved2; } memory = {
+        .pages = pages, .ranges = 1, .address = address, .count = pages };
+    uint32_t size = ONE_RECEIVER + sizeof(memory);
+    struct ffa_object *o = calloc(1, sizeof(*o) + size);
+
+    if (!o)
+        return 0;
+    o->size = o->filled = size;
+    o->d.attributes = 0x2f | NOT_SECURE;        /* normal memory with caches, shared by all cores */
+    o->d.flags = TYPE_SHARE;
+    o->d.handle = 0xffffffc0 + f->next_handle++;
+    o->d.receivers = 1;
+    o->d.receiver[0].id = TRUSTY_ID;
+    o->d.receiver[0].permissions = 2;           /* read and write */
+    o->d.receiver[0].ranges = ONE_RECEIVER;
+    memcpy(o->bytes + ONE_RECEIVER, &memory, sizeof(memory));
+    o->next = f->objects;
+    f->objects = o;
+    return o->d.handle;
+}
+
+void ffa_withdraw(struct ffa *f, uint64_t handle)
+{
+    struct ffa_object **o = find(f, handle);
+
+    if (*o && !(*o)->users)
+        discard(o);
+}
+
 void ffa_free(struct ffa *f)
 {
     while (f->objects)

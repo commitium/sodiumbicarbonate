@@ -23,6 +23,9 @@ struct ffa {
 
 /* Handle a call, with its arguments and results in x[0] to x[7]. False if it is not one of these. */
 bool ffa_call(struct ffa *f, struct bus *bus, bool secure, uint64_t x[8]);
+/* Memory that the emulator shares with the secure world, as if the normal one did. 0 without memory for it. */
+uint64_t ffa_offer(struct ffa *f, uint64_t address, uint32_t pages);
+void ffa_withdraw(struct ffa *f, uint64_t handle);
 void ffa_free(struct ffa *f);
 
 #endif
