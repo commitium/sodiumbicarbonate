@@ -28,6 +28,7 @@ static void usage(const char *argv0)
             "  -p FILE  keep a copy of the screen in a file, as PPM\n"
             "  -N       network card, connected through passt, which must be installed\n"
             "  -l FILE  serial ports for Android's virtual phone; its log goes to the file\n"
+            "           (with -u: only the log)\n"
             "  -d FILE  be a Pixel 11, with this Tensor G6 device tree (malibu-b0.dtb)\n"
             "  -u FILE  with -d: have the phone's own hardware, with this image of its storage\n"
             "  -c TEXT  kernel command line \n"

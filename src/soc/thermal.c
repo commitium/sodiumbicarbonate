@@ -51,10 +51,27 @@ struct device thermal_tables(void)
 
 /* ---- Messages: the request and an argument, then the zone or thermistor, and an error on the way back ---- */
 
-void thermal_message(const uint32_t in[3], uint32_t out[3])
+/* The power that a zone's part takes at a level, in mW; and how many levels there are. */
+static unsigned power(const struct tree *t, const char *part, unsigned level, uint32_t *mw)
+{
+    unsigned mhz, levels = frequencies_of(part, level, &mhz);
+    int node = tree_compatible(t, -1, !strcmp(part, "tpu") ? "google,edgetpu-malibu" : "google,gxp-mbu");
+
+    if (level < levels)                         /* made up: 3 W at 4 GHz, and less than in proportion below */
+        *mw = 20 + mhz * (mhz / 16) / 340;
+    if (levels || (strcmp(part, "tpu") && strcmp(part, "aur")))
+        return levels;
+    /* For these two the device tree has pairs of a frequency and the power. */
+    levels = tree_cell(t, node, "gcip-dvfs-table-size", 0, 0);
+    if (level < levels)
+        *mw = tree_cell(t, node, "gcip-dvfs-table", 2 * level + 1, 0);
+    return levels;
+}
+
+void thermal_message(const struct tree *t, const uint32_t in[3], uint32_t out[3])
 {
     unsigned request = in[0] & 0xff, argument = in[0] >> 8 & 0xff, zone = in[0] >> 16 & 0xff;
-    unsigned levels, mhz;
+    unsigned levels;
 
     out[0] = in[0] & 0xff00ff;
     switch (request) {
@@ -74,9 +91,7 @@ void thermal_message(const uint32_t in[3], uint32_t out[3])
         out[2] = lengths[argument];
         break;
     case POWER:
-        levels = zone < NZONES && zones[zone] ? frequencies_of(zones[zone], argument, &mhz) : 0;
-        if (argument < levels)                  /* made up: 3 W at 4 GHz, and less than in proportion below */
-            out[1] = 20 + mhz * (mhz / 16) / 340;
+        levels = zone < NZONES && zones[zone] ? power(t, zones[zone], argument, &out[1]) : 0;
         out[2] = levels ? levels - 1 : 0;
         break;
     }

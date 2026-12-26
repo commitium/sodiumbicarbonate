@@ -61,7 +61,7 @@ bool machine_init(struct machine *m, const struct board *board, unsigned ncpus,
     uart_init(&m->uart, board->uart_kind, stdout, &m->gic, board->uart_irq);
     pci_init(&m->pci, &m->bus, &m->gic, board->pci_irq);
     if ((extras->disk && !disk_init(&m->disk, &m->pci, extras->disk)) ||
-        (extras->log && !console_init(&m->console, &m->pci, extras->log)))
+        (extras->log && !extras->storage && !console_init(&m->console, &m->pci, extras->log)))
         return false;
     if (extras->net && !net_init(&m->net, &m->pci))
         return false;

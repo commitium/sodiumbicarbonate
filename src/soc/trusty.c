@@ -275,7 +275,7 @@ bool trusty_init(struct trusty *t, struct machine *m, int storage)
     }
     memcpy(bus_ram_ptr(&m->bus, BOOT_ARGUMENTS, sizeof(model)), model, sizeof(model));
     t->secure.verbose = m->verbose;
-    if (!secure_init(&t->secure, &m->bus))
+    if (!secure_init(&t->secure, &m->bus, &m->gic, bus_ram_ptr(&m->bus, CONFIG_BASE, CONFIG_SIZE), CONFIG_SIZE))
         return false;
     for (unsigned i = 0; i < m->ncpus; i++)
         if (!(t->cores[i].other = calloc(1, sizeof(struct world))))

@@ -11,6 +11,7 @@ add_library(g6core STATIC
   src/loader.c
   src/fdt.c
   src/tree.c
+  src/sha256.c
   src/mem/bus.c
   src/mem/mmu.c
   src/soc/uart.c
@@ -34,6 +35,7 @@ add_library(g6core STATIC
   src/soc/mailbox.c
   src/soc/cpm.c
   src/soc/gsa.c
+  src/soc/logs.c
   src/soc/smmu.c
   src/soc/spmi.c
   src/soc/sst.c

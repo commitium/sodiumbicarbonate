@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "soc/logs.h"
 #include "soc/machine.h"
 
 /* The number of registers for messages in each mailbox of a group, by position. */
@@ -351,6 +352,13 @@ static struct dma dma_of(struct phone *p, int node)
                          .stream = tree_cell(&p->tree, node, "iommus", 1, 0) };
 }
 
+static bool add_security(struct phone *p)
+{
+    p->gsa = (struct gsa){ .dma = dma_of(p, tree_compatible(&p->tree, -1, "google,gs101-gsa-v1")),
+                           .verbose = p->m->verbose };
+    return true;
+}
+
 static void power_written(void *phone, unsigned node, uint64_t value)
 {
     struct phone *p = phone;
@@ -414,7 +422,6 @@ bool phone_init(struct phone *p, struct machine *m, const uint8_t *tree, size_t 
     uint8_t *copy;
 
     p->m = m;
-    p->gsa.verbose = m->verbose;
     copy = memcpy(allocate(p, length), tree, length);
     if (!tree_read(&p->tree, copy, length)) {
         fprintf(stderr, "g6emu: the device tree is damaged\n");
@@ -424,11 +431,13 @@ bool phone_init(struct phone *p, struct machine *m, const uint8_t *tree, size_t 
     p->mailboxes = allocate(p, p->tree.nnodes * sizeof(*p->mailboxes));
     p->smmus = allocate(p, p->tree.nnodes * sizeof(*p->smmus));
     return add_aggregators(p) && add_mailboxes(p) && add_power_manager(p) && add_smmus(p) &&
-           add_spmi(p) && add_timer(p) && add_frequencies(p) && add_storage(p) && add_ready(p);
+           add_spmi(p) && add_timer(p) && add_frequencies(p) && add_security(p) && add_storage(p) && add_ready(p) &&
+           (!m->extras.log || logs_open(m->extras.log));
 }
 
 void phone_free(struct phone *p)
 {
+    logs_close();
     cpm_free(&p->cpm);
     ufs_free(&p->ufs);
     trusty_free(&p->trusty);

@@ -28,6 +28,7 @@ struct cpm_setting {
 };
 
 struct cpm {
+    const struct tree *tree;
     struct mailbox *out;                /* to the cores */
     bool verbose;
     unsigned files_service;             /* the number of the file system's service */

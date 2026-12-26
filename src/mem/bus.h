@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define BUS_MAX_DEVICES 256
+#define BUS_MAX_DEVICES 512
 
 struct device {
     const char *name;

@@ -8,9 +8,10 @@
 #define G6_THERMAL_H
 
 #include "mem/bus.h"
+#include "tree.h"
 
 /* Answer a request. */
-void thermal_message(const uint32_t in[3], uint32_t out[3]);
+void thermal_message(const struct tree *t, const uint32_t in[3], uint32_t out[3]);
 /* The shared memory. */
 struct device thermal_tables(void);
 

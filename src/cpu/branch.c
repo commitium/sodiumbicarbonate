@@ -1,6 +1,7 @@
 /* Branches and exception-generating instructions. */
 #include "cpu/internal.h"
 #include "mem/mmu.h"
+#include "soc/logs.h"
 #include "soc/machine.h"
 
 #define SYS_EXIT 0x18
@@ -29,6 +30,8 @@ static enum step_result exception(struct cpu *cpu, uint32_t insn)
 
     switch (insn & 0xffe0001f) {
     case 0xd4000001:                                    /* SVC */
+        if (logs_wanted && !cpu->el && !cpu->secure)
+            logs_call(cpu);
         res = trap(cpu, EC_SVC, imm);
         break;
     case 0xd4000002:                                    /* HVC */

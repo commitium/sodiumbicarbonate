@@ -296,7 +296,7 @@ void cpm_message(void *cpm, struct mailbox *box, const uint32_t *message)
             frequencies_message(message + 1, answer + 1);
             break;
         case TEMPERATURES:
-            thermal_message(message + 1, answer + 1);
+            thermal_message(c->tree, message + 1, answer + 1);
             break;
         default:
             if (c->verbose)
@@ -315,7 +315,7 @@ bool cpm_init(struct cpm *c, const struct tree *t, struct mailbox *out, bool ver
 {
     int clocks = tree_compatible(t, -1, "google,cpm-clk");
 
-    *c = (struct cpm){ .out = out, .verbose = verbose };
+    *c = (struct cpm){ .tree = t, .out = out, .verbose = verbose };
     c->files_service = tree_cell(t, tree_compatible(t, -1, "google,mbfs_cpm_backend"), "service-idx", 0, 0x14);
     if (!(c->nodes = calloc(1, sizeof(*c->nodes))))
         return false;
