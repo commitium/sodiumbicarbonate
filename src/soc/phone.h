@@ -34,6 +34,7 @@ struct phone {
     struct sst sst;
     struct frequencies frequencies;
     struct ufs ufs;
+    struct titan titan;
     struct trusty trusty;
     unsigned ufs_power;                 /* the power manager's file for it */
     void **memory;                      /* what the devices are in */

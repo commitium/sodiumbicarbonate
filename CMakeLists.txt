@@ -12,11 +12,13 @@ add_library(g6core STATIC
   src/fdt.c
   src/tree.c
   src/sha256.c
+  src/aes.c
   src/mem/bus.c
   src/mem/mmu.c
   src/soc/uart.c
   src/soc/ufs.c
   src/soc/rpmb.c
+  src/soc/titan.c
   src/soc/bootloader.c
   src/soc/console.c
   src/soc/disk.c

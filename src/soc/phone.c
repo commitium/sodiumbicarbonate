@@ -376,6 +376,27 @@ static bool add_frequencies(struct phone *p)
            (!frequencies_votes(&p->frequencies, &p->tree, &votes) || add(p, &votes));
 }
 
+static uint64_t milliseconds(void *machine)
+{
+    return machine_time(machine) / (CNTFRQ / 1000);
+}
+
+/* What it keeps is next to the storage. */
+static bool add_titan(struct phone *p)
+{
+    char *name = allocate(p, strlen(p->m->extras.storage) + sizeof(".titan"));
+
+    strcpy(name, p->m->extras.storage);
+    strcat(name, ".titan");
+    if (!titan_init(&p->titan, name))
+        fprintf(stderr, "g6emu: %s: cannot be used: the Titan chip will forget everything\n", name);
+    p->titan.verbose = p->m->verbose;
+    p->titan.now = milliseconds;
+    p->titan.clock = p->m;
+    p->gsa.titan = &p->titan;
+    return true;
+}
+
 static bool add_storage(struct phone *p)
 {
     const struct tree *t = &p->tree;
@@ -385,7 +406,7 @@ static bool add_storage(struct phone *p)
 
     if (node < 0)
         return true;
-    if (!ufs_init(&p->ufs, p->m->extras.storage))
+    if (!ufs_init(&p->ufs, p->m->extras.storage) || !add_titan(p))
         return false;
     p->ufs.verbose = p->m->verbose;
     p->ufs.dma = dma_of(p, node);
@@ -440,6 +461,7 @@ void phone_free(struct phone *p)
     logs_close();
     cpm_free(&p->cpm);
     ufs_free(&p->ufs);
+    titan_free(&p->titan);
     trusty_free(&p->trusty);
     tree_free(&p->tree);
     for (unsigned i = 0; i < p->nmemory; i++)

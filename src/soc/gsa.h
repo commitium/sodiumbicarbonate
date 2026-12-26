@@ -9,11 +9,13 @@
 
 #include "soc/mailbox.h"
 #include "soc/smmu.h"
+#include "soc/titan.h"
 
 #define GSA_WORDS 16                    /* in a message */
 
 struct gsa {
     struct dma dma;                     /* data that is too long for a message is in memory */
+    struct titan *titan;                /* NULL if there is none */
     bool trusted;                       /* this mailbox is Trusty's */
     bool verbose;
 };

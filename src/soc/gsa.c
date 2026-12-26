@@ -8,6 +8,7 @@
 
 enum {
     CHIP_ID = 3, ECHO = 34, TPU_COMMAND = 51, UNLOAD_TPU = 52,
+    TITAN_RESET = 60, TITAN_TRANSFER = 61, TITAN_CALL = 65,
     MAKE_KEY = 70, PASS_KEY = 71, DERIVE_SECRET = 72, PROGRAM_KEY = 73, RESTORE_KEYS = 74, SET_KEY_MODE = 75,
     AOC_COMMAND = 91, UNLOAD_AOC = 92, DEBUG_STATUS = 100, DEBUG_CHIP_ID = 101, ROM_VERSION = 140,
     STAY_AWAKE = 150, MAY_SLEEP = 151, SUSPENDING = 152, RESUMED = 153, DSP_COMMAND = 241, UNLOAD_DSP = 242,
@@ -131,6 +132,32 @@ static int storage_key(const struct gsa *g, uint32_t command, const uint32_t *ar
     return size >= sizeof(w) && dma_write(&g->dma, address(arguments), &w, sizeof(w)) ? (int)sizeof(w) : -1;
 }
 
+/* ---- The Titan chip, which only this processor is connected to ---- */
+
+/* The command, the size of the data and where it is. */
+static bool transfer(const struct gsa *g, const uint32_t *arguments)
+{
+    uint8_t data[2048];
+    uint32_t command = arguments[0], length = arguments[1];
+    bool read = command & TITAN_READ;
+
+    return length <= sizeof(data) && (read || dma_read(&g->dma, address(arguments + 2), data, length)) &&
+           titan_transfer(g->titan, command, data, length) &&
+           (!read || dma_write(&g->dma, address(arguments + 2), data, length));
+}
+
+/* The app and its parameter, where the data is and its length, and the same for the answer. */
+static bool call(const struct gsa *g, const uint32_t *arguments, uint32_t results[2])
+{
+    uint8_t in[TITAN_DATA], out[TITAN_DATA];
+
+    results[1] = arguments[7] < sizeof(out) ? arguments[7] : sizeof(out);
+    if (arguments[4] > sizeof(in) || !dma_read(&g->dma, address(arguments + 2), in, arguments[4]))
+        return false;
+    results[0] = titan_call(g->titan, arguments[0], arguments[1], in, arguments[4], out, &results[1]);
+    return dma_write(&g->dma, address(arguments + 5), out, results[1]);
+}
+
 /* ---- Messages ---- */
 
 /* For Trusty only. The answer is an error, the number of results, and those. */
@@ -193,6 +220,15 @@ void gsa_message(void *opaque, struct mailbox *box, const uint32_t *message)
         answer[1] = length < 0 ? BAD_ARGUMENTS : 0;
         answer[2] = length >= 0;
         answer[3] = length < 0 ? 0 : (uint32_t)length;
+        break;
+    case TITAN_TRANSFER:
+        answer[1] = g->titan && transfer(g, message + 2) ? 0 : GENERIC_ERROR;
+        break;
+    case TITAN_CALL:
+        answer[1] = g->titan && call(g, message + 2, answer + 3) ? 0 : GENERIC_ERROR;
+        answer[2] = answer[1] ? 0 : 2;
+        break;
+    case TITAN_RESET:
         break;
     case STAY_AWAKE: case MAY_SLEEP: case SUSPENDING: case RESUMED: case RESTORE_KEYS: case SET_KEY_MODE:
     case UNLOAD_TPU: case UNLOAD_AOC: case UNLOAD_DSP:

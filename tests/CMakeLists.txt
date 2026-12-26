@@ -6,6 +6,10 @@ add_executable(decode_probe decode_probe.c)
 target_link_libraries(decode_probe PRIVATE g6core)
 add_test(NAME decode_probe COMMAND decode_probe)
 
+add_executable(secrets secrets.c)
+target_link_libraries(secrets PRIVATE g6core)
+add_test(NAME secrets COMMAND secrets ${CMAKE_CURRENT_BINARY_DIR}/secrets)
+
 if(NOT AARCH64_CC)
   message(WARNING "aarch64-linux-gnu-gcc not found: guest tests are disabled")
   return()

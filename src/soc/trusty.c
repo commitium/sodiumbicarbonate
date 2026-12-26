@@ -290,6 +290,8 @@ bool trusty_init(struct trusty *t, struct machine *m, int storage)
     t->secure.verbose = m->verbose;
     if (!secure_init(&t->secure, &m->bus, &m->gic, bus_ram_ptr(&m->bus, CONFIG_BASE, CONFIG_SIZE), CONFIG_SIZE))
         return false;
+    t->secure.gsa.titan = &m->phone.titan;
+    memcpy(m->phone.titan.boot_hash, t->loader.digest, sizeof(t->loader.digest));
     for (unsigned i = 0; i < m->ncpus; i++)
         if (!(t->cores[i].other = calloc(1, sizeof(struct world))))
             return false;
