@@ -12,7 +12,7 @@
 /* The services a message can be for. */
 enum {
     PING = 0, POWER_BLOCKS = 5, CONTROLLERS = 8, POWER_CHIP = 0x0a, TEMPERATURES = 0x0c, FREQUENCIES = 0x0e,
-    STATISTICS = 0x68,
+    STATISTICS = 0x68, METERS = 0x69,
 };
 enum { REQUEST = 1, RESPONSE = 2 };             /* kinds of message */
 
@@ -302,6 +302,9 @@ void cpm_message(void *cpm, struct mailbox *box, const uint32_t *message)
             break;
         case STATISTICS:
             statistics_message(message + 1, answer + 1);
+            break;
+        case METERS:
+            statistics_meter_message(message + 1, answer + 1);
             break;
         default:
             if (c->verbose)

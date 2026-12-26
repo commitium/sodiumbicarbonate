@@ -302,6 +302,7 @@ static const struct ready {
     { 0x0a240000, 0x1000, 0x08, 1 },            /* USB and DisplayPort switch: acknowledged */
     { 0x0a2b3000, 0x80, 0x28, 1 << 15 },        /* USB PHY: its memory is ready */
     { 0x0f7d8000, 0x800, 0x04, 0x100 },         /* display link: version 1.00 */
+    { 0x3480a000, 0x1000, 0x04, 1 },            /* the GPU's power switch: acknowledged */
 };
 
 struct ready_device {

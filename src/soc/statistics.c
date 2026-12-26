@@ -12,6 +12,10 @@ enum { PLATFORM, BLOCKS, CONTROLLERS, CORES, MANAGER, BLOCKERS, VOTES, GATED };
 enum { SAMPLE_TIME = 100, TICKS_PER_MS = 38400 };
 enum { HEADER = 12, VERSION = 1 };
 
+/* The meters' memory comes after that: a version, and what they have counted so far. */
+#define METER_BASE (STATISTICS_BASE + STATISTICS_SECTIONS * STATISTICS_SPACE)
+enum { METER_SPACE = 0x400, METER_ADDRESS = 0 };
+
 /* What the sections are about. */
 enum {
     PLATFORM_STATES = 6, BLOCK_STATES = 2, NBLOCKS = 60, MANAGER_STATES = 3,
@@ -104,14 +108,21 @@ void statistics_message(const uint32_t in[3], uint32_t out[3])
         out[2] = (uint32_t)STATISTICS_BASE + in[1] * STATISTICS_SPACE;
 }
 
+void statistics_meter_message(const uint32_t in[3], uint32_t out[3])
+{
+    out[0] = in[0];                             /* and no error: settings make no difference */
+    if (in[0] == METER_ADDRESS)
+        out[2] = (uint32_t)METER_BASE;
+}
+
 static bool statistics_read(void *opaque, uint64_t offset, unsigned size, uint64_t *value)
 {
     struct statistics *s = opaque;
 
-    update(s);
-    *value = 0;
+    *value = offset == sizeof(s->memory) ? VERSION : 0;
     if (offset + size > sizeof(s->memory))
-        return false;
+        return true;
+    update(s);
     memcpy(value, s->memory[0] + offset, size);
     return true;
 }
@@ -124,6 +135,6 @@ static bool statistics_write(void *opaque, uint64_t offset, unsigned size, uint6
 
 struct device statistics_device(struct statistics *s)
 {
-    return (struct device){ .name = "power statistics", .base = STATISTICS_BASE, .size = sizeof(s->memory),
+    return (struct device){ .name = "power statistics", .base = STATISTICS_BASE, .size = sizeof(s->memory) + METER_SPACE,
                             .opaque = s, .read = statistics_read, .write = statistics_write };
 }

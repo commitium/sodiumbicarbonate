@@ -39,6 +39,13 @@ androidboot.hardware=cubs
 androidboot.hardware.platform=malibu
 androidboot.hardware.sku=cubs
 androidboot.revision=MP1.0
+androidboot.hw.soc.rev=2
+androidboot.hw.soc.variant=0
+androidboot.hw.soc.id=0c35b8d456e27a190000000000000000
+androidboot.hardware.cpu.pagesize=4096
+androidboot.hardware.ddr=6GiB,Emulated,LPDDR5X,0000
+androidboot.hardware.ufs=64GB,Emulated
+androidboot.fuse_state=PROD
 androidboot.serialno=TENSORG6EMULATOR
 androidboot.slot_suffix=_a
 androidboot.force_normal_boot=1
@@ -179,6 +186,7 @@ def main():
     parser.add_argument("--data", type=int, default=16, metavar="GB", help="size of the user's data (16)")
     parser.add_argument("--setting", action="append", default=[], metavar="NAME=VALUE",
                         help="tell Android this too (androidboot...)")
+    parser.add_argument("--keep", action="store_true", help="leave the storage as it is; write only the rest")
     args = parser.parse_args()
     os.makedirs(args.output, exist_ok=True)
 
@@ -217,6 +225,8 @@ def main():
                              check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
         save("cmdline", f"{own} {' '.join(cmdline.split())}\n".encode())
 
+        if args.keep:
+            return
         contents = {f"{n}_a": image(n) for n in
                     ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo", "pvmfw", "vbmeta")}
         contents.update({f"{name}_a": data for (name, _), data in loader.items()})
@@ -230,6 +240,10 @@ def main():
                 partitions.append((name, kind, identity, size, contents.get(name)))
         partitions.sort(key=lambda p: p[0] == "userdata")       # the last, as it can grow
         write_disk(os.path.join(args.output, "disk.img"), partitions)
+        # What the emulator keeps of the phone's other memories belongs to the old one.
+        for name in ("disk.img.rpmb", "disk.img.titan"):
+            if os.path.exists(os.path.join(args.output, name)):
+                os.remove(os.path.join(args.output, name))
 
 
 if __name__ == "__main__":
